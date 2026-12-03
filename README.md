@@ -19,6 +19,38 @@ analytics-assessment/
 
 ```
 
+## Architecture & Data Model
+
+```text
+[Raw Retail Data]
+       │
+       ▼
+  pipeline.py (Python ingestion, validation & partitioning)
+       │
+       ├──► DuckDB: retail_analytics.duckdb
+       │       ├── clean_sales           (511,565 valid rows; invoice_no not starting with 'C', quantity > 0, unit_price > 0)
+       │       ├── cancellations         (10,206 isolated cancellation & non-positive quantity/price rows)
+       │       └── kpi_customer_retention (cohort/monthly retention series across Dec 2009 – Dec 2010)
+       │
+       ├──► CSV Exports (e.g., clean_sales.csv, cancellations.csv)
+       │
+       ▼
+  Power BI (.pbix) ──► dashboard.pdf (Single-page executive summary)
+```
+
+
+
+## Data Model Decisions & Trade-Offs
+
+Isolating Cancellations Instead of Hard-Deleting: Partitioning 'C'-prefixed invoices and non-positive rows into cancellations (10,206 rows) rather than deleting them prevents revenue and order inflation in clean_sales while preserving full auditability for return/adjustment analysis.
+
+DuckDB Embedded Analytical Store: Using DuckDB (retail_analytics.duckdb) provides fast local SQL execution and reproducible table generation without external database server overhead, at the trade-off of keeping the binary database file local/ignored in Git and regenerating it via pipeline.py.
+
+Cohort Retention End-of-Window Censoring: Monthly retention drops to 21.53% in November 2010 and 0.00% in December 2010 because no subsequent period exists past the end of the dataset window to observe repeat activity—a standard right-censoring behavior that is documented rather than artificially smoothed.
+
+Single-Page Power BI Summary: Consolidating KPI cards, trend visuals, top products, and country breakdown onto one page (dashboard.pdf) keeps executive reporting scannable at the trade-off of limiting deep multi-page drill-downs in the static PDF export.
+
+
 ## Data Hygiene & Cleaning Rules
 
 
@@ -115,5 +147,41 @@ python pipeline.py
 python -c "import duckdb; con = duckdb.connect('retail_analytics.duckdb'); print('cancellations:', con.sql('SELECT COUNT(*) FROM cancellations').fetchall()); print('clean_sales:', con.sql('SELECT COUNT(*), ROUND(SUM(quantity * unit_price), 2), COUNT(DISTINCT invoice_no) FROM clean_sales').fetchall())"
 
 ```
+
+
+
+## How to Refresh the Dashboard
+
+Re-run the data pipeline: Execute python pipeline.py (and apply any SQL updates from metrics_definitions.sql) so retail_analytics.duckdb and exported CSVs reflect the latest data.
+
+Clear active filters in Power BI: Open the .pbix report in Power BI Desktop and clear any active selections on the Year / Month or Country slicers (and confirm no leftover visual-level filters remain on KPI cards).
+
+Refresh visuals: Click Refresh on the Home ribbon in Power BI Desktop to pull the updated DuckDB / source data into all visuals.
+
+Save and re-export PDF: Save the .pbix file (Ctrl + S), then select File → Export → Export to PDF to overwrite dashboard.pdf and verify the exported single-page layout.
+
+
+Time Spent: 3 hours and 13 minutes (9:15 AM - 12:28 PM):
+
+
+ ## Estimated time breakdown
+
+ 
+| Priority | Task | Approx. Time | What It Covered |
+| :--- | :--- | :--- | :--- |
+| **1 (High)** | **Data Cleaning, SQL & DuckDB Verification** | ~55 min | Isolating `10,206` cancellation/invalid rows vs. `511,565` clean rows, verifying `$10,305,892.02` revenue, `20,951` orders, `$491.90` AOV, and `34.17%` average retention in `retail_analytics.duckdb` |
+| **2 (High)** | **Power BI Report & Single-Page PDF Export** | ~65 min | Building visuals, fixing card types and visual/slicer filters so numbers match ground truth, and exporting `dashboard.pdf` |
+| **3 (Medium)** | **Pipeline & Metric Documentation (`pipeline.py`, `metrics_definitions.sql`, `metrics_documentation.md`)** | ~40 min | Structuring pipeline logic, SQL definitions, formulas, and business assumptions |
+| **4 (Medium)** | **Repository Hygiene & `README.md` Finalization** | ~33 min | Confirming GitHub upload vs. `.gitignore` exclusions (`.env`, `retail_analytics.duckdb`, `exports/`) and formatting `README.md` with architecture, trade-offs, refresh steps, and session time |
+
+
+
+
+## What Was Deferred (Out of Scope / Excluded from Repo)
+
+* **Multi-Page Drill-Down Views & Custom Visual Styling in Power BI:** Deferred secondary drill-through pages, cosmetic theme polish, and extra chart types in favor of a single-page executive summary (`dashboard.pdf`) verified against DuckDB ground-truth metrics.
+* **Live Power BI Service Publishing (`dashboard_link.txt`):** Deferred publishing to a cloud workspace and sharing a live link in favor of exporting a static, self-contained single-page `dashboard.pdf`.
+* **Automated Scheduling & Orchestration:** Deferred cron/Airflow/GitHub Actions scheduling so `pipeline.py` runs deterministically on demand via CLI.
+* **Tracking Heavy Binary & Generated Artifacts in Git:** Excluded `retail_analytics.duckdb` (~33 MB), `exports/`, `dashboard.pbix` (~4 MB), and local `.env` from version control via `.gitignore` so the repository stays lightweight and reproducible from `pipeline.py` and `metrics_definitions.sql`.
 
 
