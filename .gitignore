@@ -1,0 +1,25 @@
+# Environment & secrets
+.env
+
+# DuckDB database & lock/WAL files
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp
+
+# Exported CSVs & local data
+exports/
+*.csv
+*.xlsx
+data/
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# IDE / OS junk
+.DS_Store
+Thumbs.db
