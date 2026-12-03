@@ -185,3 +185,9 @@ Time Spent: 3 hours and 13 minutes (9:15 AM - 12:28 PM):
 * **Tracking Heavy Binary & Generated Artifacts in Git:** Excluded `retail_analytics.duckdb` (~33 MB), `exports/`, `dashboard.pbix` (~4 MB), and local `.env` from version control via `.gitignore` so the repository stays lightweight and reproducible from `pipeline.py` and `metrics_definitions.sql`.
 
 
+
+## What i could add with more time
+
+I would have also implemented statistical analysis using R. 
+
+
