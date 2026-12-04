@@ -29,7 +29,7 @@ analytics-assessment/
        │
        ├──► DuckDB: retail_analytics.duckdb
        │       ├── clean_sales           (511,565 valid rows; invoice_no not starting with 'C', quantity > 0, unit_price > 0)
-       │       ├── cancellations         (10,206 isolated cancellation & non-positive quantity/price rows)
+       │       ├── cancellations         (10,206 isolated cancellation row count alongside the filtered non-positive quantity/price rows [12,325 non-positive qty, 3,690 non-positive price])
        │       └── kpi_customer_retention (cohort/monthly retention series across Dec 2009 – Dec 2010)
        │
        ├──► CSV Exports (e.g., clean_sales.csv, cancellations.csv)
