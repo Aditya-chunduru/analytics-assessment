@@ -64,6 +64,16 @@ clean_sales (511,565 rows): Excludes 'C'-prefixed cancellation invoices (invoice
 cancellations (10,206 rows): Isolates all 'C'-prefixed cancellation lines and non-positive quantity/price rows into cancellations.csv so return activity remains auditable without reducing valid sales totals.
 
 
+### Audit Summary (Raw Ingestion Breakdown)
+- **Clean Sales (`clean_sales`):** `511,565` valid rows retained.
+- **Cancellations (`C`-prefixed invoices):** `10,206` rows isolated into `cancellations`.
+- **Non-Positive / Invalid Values:** `12,326` rows with non-positive quantities and `3,690` rows with non-positive unit prices flagged (overlapping with `C`-cancellations, while ~2,120 non-`C` rows represent stock adjustments or manual overrides).
+- **Missing `customer_id`:** `107,927` guest/anonymous line items (~21% of clean sales) retained in `clean_sales` for gross revenue and order totals, but excluded from customer-level retention and CLV views.
+
+
+
+
+
 ## Key Metrics & Verified Results
 
 
