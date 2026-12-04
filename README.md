@@ -51,6 +51,20 @@ Cohort Retention End-of-Window Censoring: Monthly retention drops to 21.53% in N
 Single-Page Power BI Summary: Consolidating KPI cards, trend visuals, top products, and country breakdown onto one page (dashboard.pdf) keeps executive reporting scannable at the trade-off of limiting deep multi-page drill-downs in the static PDF export.
 
 
+## SQL KPI Layer & Design Choices (`metrics_definitions.sql`)
+Analytical views (`kpi_overview`, `kpi_monthly_revenue`, `kpi_top_products`, `kpi_top_countries`, `kpi_customer_retention`, and `kpi_customer_clv`) sit on top of `clean_sales` so business logic lives in SQL rather than inside individual Power BI visuals:
+
+- **Order-Level AOV (`COUNT(DISTINCT invoice_no)`):** Divides revenue by distinct invoices rather than total row counts (since one invoice spans multiple line items), wrapped in `NULLIF(..., 0)` to guard against divide-by-zero errors.
+- **Guest Checkouts vs. Customer Metrics:** `NULL` `customer_id` rows count toward `total_revenue` and `total_orders` in `kpi_overview`, but are filtered out (`WHERE customer_id IS NOT NULL`) in `kpi_customer_retention` and `kpi_customer_clv` so anonymous checkouts do not merge into one synthetic customer.
+
+
+- **Month-over-Month Retention (`LEFT JOIN` + `DISTINCT`):** Self-joins monthly active customers to the following month using a `LEFT JOIN` so non-returning customers remain in the denominator rather than being dropped—preserving baseline counts and exposing December right-censoring.
+- **Product & Window Accuracy:** `kpi_top_products` groups strictly by `stock_code` using `MAX(description)` to prevent splitting products with minor description text differences, and `kpi_customer_clv` reports `observed_customer_revenue` to reflect spend strictly within the dataset window.
+
+
+
+
+
 ## Data Hygiene & Cleaning Rules
 
 
