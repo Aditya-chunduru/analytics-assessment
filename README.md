@@ -186,8 +186,10 @@ Time Spent: 3 hours and 13 minutes (9:15 AM - 12:28 PM):
 
 
 
-## What i could add with more time
+## What I Could Add With More Time
 
-I would have also implemented statistical analysis using R. 
+
+- **Statistical Analysis (R):** Build on top of the `clean_sales` DuckDB table to move beyond descriptive KPIs—such as analyzing order-value distributions and outliers, modeling cohort retention curves, and testing whether month-over-month retention shifts are statistically significant.
+
 
 
