@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+
 import duckdb
 import kagglehub
 from dotenv import load_dotenv
