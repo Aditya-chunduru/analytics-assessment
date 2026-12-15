@@ -43,9 +43,6 @@ FROM clean_sales
 GROUP BY 1
 ORDER BY country_revenue DESC;
 
-
-
-
 CREATE OR REPLACE VIEW kpi_customer_retention AS
 WITH monthly_customers AS (
     SELECT DISTINCT
@@ -54,7 +51,6 @@ WITH monthly_customers AS (
     FROM clean_sales
     WHERE customer_id IS NOT NULL
 ),
-
 retention_pairs AS (
     SELECT
         curr.active_month AS cohort_month,
@@ -71,7 +67,7 @@ SELECT
     active_customers,
     retained_next_month_customers,
     ROUND(
-        100.0 * retained_next_month_customers / NULLIF(active_customers, 0),
+        (100.0 * retained_next_month_customers / NULLIF(active_customers, 0))::NUMERIC,
         2
     ) AS retention_rate_pct
 FROM retention_pairs
