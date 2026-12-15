@@ -1,22 +1,33 @@
 import csv
+from datetime import datetime, timedelta
 import os
 from pathlib import Path
+from typing import Any
 
+from dotenv import load_dotenv
 import kagglehub
 import openpyxl
 import psycopg
-from dotenv import load_dotenv
 
 
-def load_config() -> dict:
+def load_config() -> dict[str, str]:
     load_dotenv()
     dataset = os.getenv("KAGGLE_DATASET", "lakshmi25npathi/online-retail-dataset").strip()
     if not dataset:
         raise ValueError("Missing KAGGLE_DATASET in environment or .env")
 
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if not database_url:
+        host = os.getenv("PGHOST", "localhost").strip()
+        port = os.getenv("PGPORT", "5432").strip()
+        dbname = os.getenv("PGDATABASE", "analytics").strip()
+        user = os.getenv("PGUSER", "postgres").strip()
+        password = os.getenv("PGPASSWORD", "").strip()
+        database_url = f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
+
     return {
         "kaggle_dataset": dataset,
-        "duckdb_path": os.getenv("DUCKDB_PATH", "retail_analytics.duckdb").strip(),
+        "database_url": database_url,
         "exports_dir": os.getenv("EXPORTS_DIR", "exports").strip(),
     }
 
@@ -37,6 +48,98 @@ def resolve_data_file(dataset_dir: str) -> Path:
     return candidates[0]
 
 
+def _normalize_cell(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    text = str(value).strip()
+    return text if text else None
+
+
+def iter_source_rows(data_file: Path) -> tuple[list[str], list[list[str | None]]]:
+    if data_file.suffix.lower() == ".csv":
+        with data_file.open("r", encoding="utf-8", errors="replace", newline="") as f:
+            reader = csv.reader(f)
+            raw_headers = next(reader, [])
+            headers = [h.strip() for h in raw_headers]
+            rows = [
+                [_normalize_cell(cell) if idx < len(row) else None for idx in range(len(headers))]
+                for row in reader
+                for cell in [row]
+            ]
+            return headers, rows
+
+    wb = openpyxl.load_workbook(data_file, read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        if ws is None:
+            raise ValueError(f"No active worksheet found in {data_file}")
+        iterator = ws.iter_rows(values_only=True)
+        raw_headers = next(iterator, ())
+        headers = [str(h).strip() if h is not None else "" for h in raw_headers]
+        rows = [
+            [_normalize_cell(row[idx]) if idx < len(row) else None for idx in range(len(headers))]
+            for row in iterator
+        ]
+        return headers, rows
+    finally:
+        wb.close()
+
+
+def _parse_timestamp(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        serial = float(raw)
+        if 1 <= serial <= 200000:
+            return datetime(1899, 12, 30) + timedelta(days=serial)
+    except ValueError:
+        pass
+
+    formats = (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%m/%d/%Y %H:%M",
+        "%d/%m/%Y %H:%M",
+        "%Y-%m-%d",
+    )
+    for fmt in formats:
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    try:
+        return int(float(raw))
+    except ValueError:
+        return None
+
+
+def _parse_float(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def export_query_to_csv(cur: psycopg.Cursor[Any], query: str, dest: Path) -> None:
+    cur.execute(query)
+    columns = [desc.name for desc in cur.description or []]
+    rows = cur.fetchall()
+    with dest.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(columns)
+        writer.writerows(rows)
+
+
 def main() -> None:
     cfg = load_config()
     exports_dir = Path(cfg["exports_dir"])
@@ -47,163 +150,181 @@ def main() -> None:
     data_file = resolve_data_file(download_path)
     print(f"Using source file: {data_file}")
 
-    con = duckdb.connect(cfg["duckdb_path"])
-    try:
-        con.execute("INSTALL excel; LOAD excel;")
-        con.execute(
-            "CREATE OR REPLACE TABLE raw_transactions AS SELECT * FROM read_xlsx(?, all_varchar = true);",
-            [str(data_file)],
-        )
+    headers, rows = iter_source_rows(data_file)
+    col_idx = {name: idx for idx, name in enumerate(headers)}
+    print("Columns:", headers)
+    print(f"Raw row count: {len(rows):,}")
 
-        cols = [row[0] for row in con.execute("DESCRIBE raw_transactions").fetchall()]
-        print("Columns:", cols)
-
-        total_rows = con.execute("SELECT COUNT(*) FROM raw_transactions").fetchone()[0]
-        print(f"Raw row count: {total_rows:,}")
-
-        needed = {"Invoice", "Quantity", "Price", "Customer ID"}
-        if needed.issubset(set(cols)):
-            audit = con.execute(
+    with psycopg.connect(cfg["database_url"]) as conn:
+        with conn.cursor() as cur:
+            cur.execute("DROP TABLE IF EXISTS raw_transactions CASCADE;")
+            cur.execute(
                 """
-                SELECT
-                    COUNT(*) FILTER (WHERE TRIM(CAST("Invoice" AS VARCHAR)) LIKE 'C%') AS cancellation_rows,
-                    COUNT(*) FILTER (WHERE TRY_CAST("Quantity" AS DOUBLE) <= 0 OR "Quantity" IS NULL OR TRIM(CAST("Quantity" AS VARCHAR)) = '') AS non_positive_or_bad_qty,
-                    COUNT(*) FILTER (WHERE TRY_CAST("Price" AS DOUBLE) <= 0 OR "Price" IS NULL OR TRIM(CAST("Price" AS VARCHAR)) = '') AS non_positive_or_bad_price,
-                    COUNT(*) FILTER (WHERE "Customer ID" IS NULL OR TRIM(CAST("Customer ID" AS VARCHAR)) = '') AS missing_customer_id
-                FROM raw_transactions;
+                CREATE TABLE raw_transactions (
+                    invoice_no TEXT,
+                    stock_code TEXT,
+                    description TEXT,
+                    quantity BIGINT,
+                    invoice_timestamp TIMESTAMP,
+                    unit_price DOUBLE PRECISION,
+                    customer_id TEXT,
+                    country TEXT
+                );
                 """
-            ).fetchone()
+            )
+
+            def get_val(row: list[str | None], key: str) -> str | None:
+                idx = col_idx.get(key)
+                if idx is None or idx >= len(row):
+                    return None
+                return row[idx]
+
+            c_cancellations = 0
+            bad_qty = 0
+            bad_price = 0
+            missing_customer = 0
+            insert_rows: list[tuple[Any, ...]] = []
+
+            for row in rows:
+                inv = get_val(row, "Invoice")
+                stock = get_val(row, "StockCode")
+                desc = get_val(row, "Description")
+                qty_raw = get_val(row, "Quantity")
+                ts_raw = get_val(row, "InvoiceDate")
+                price_raw = get_val(row, "Price")
+                cust = get_val(row, "Customer ID")
+                country = get_val(row, "Country")
+
+                if inv and inv.startswith("C"):
+                    c_cancellations += 1
+                qty = _parse_int(qty_raw)
+                if qty is None or qty <= 0:
+                    bad_qty += 1
+                price = _parse_float(price_raw)
+                if price is None or price <= 0:
+                    bad_price += 1
+                if not cust:
+                    missing_customer += 1
+
+                insert_rows.append(
+                    (
+                        inv,
+                        stock,
+                        desc,
+                        qty,
+                        _parse_timestamp(ts_raw),
+                        price,
+                        cust,
+                        country,
+                    )
+                )
+
             print(
                 "Audit summary -> "
-                f"C-cancellations: {audit[0]:,}, "
-                f"non-positive/bad Qty: {audit[1]:,}, "
-                f"non-positive/bad Price: {audit[2]:,}, "
-                f"missing Customer ID: {audit[3]:,}"
+                f"C-cancellations: {c_cancellations:,}, "
+                f"non-positive/bad Qty: {bad_qty:,}, "
+                f"non-positive/bad Price: {bad_price:,}, "
+                f"missing Customer ID: {missing_customer:,}"
             )
 
-        con.execute(
-            """
-            CREATE OR REPLACE TABLE clean_sales AS
-            WITH parsed AS (
+            cur.executemany(
+                """
+                INSERT INTO raw_transactions (
+                    invoice_no, stock_code, description, quantity,
+                    invoice_timestamp, unit_price, customer_id, country
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                """,
+                insert_rows,
+            )
+
+            cur.execute("DROP TABLE IF EXISTS clean_sales CASCADE;")
+            cur.execute(
+                """
+                CREATE TABLE clean_sales AS
                 SELECT
-                    TRIM(CAST("Invoice" AS VARCHAR)) AS invoice_no,
-                    TRIM(CAST("StockCode" AS VARCHAR)) AS stock_code,
-                    NULLIF(TRIM(CAST("Description" AS VARCHAR)), '') AS description,
-                    TRY_CAST("Quantity" AS BIGINT) AS quantity,
-                    CASE
-                        WHEN TRY_CAST(TRIM(CAST("InvoiceDate" AS VARCHAR)) AS DOUBLE) IS NOT NULL
-                            THEN CAST('1899-12-30' AS TIMESTAMP)
-                                 + (TRY_CAST(TRIM(CAST("InvoiceDate" AS VARCHAR)) AS DOUBLE) * INTERVAL '1 day')
-                        ELSE COALESCE(
-                            TRY_STRPTIME(TRIM(CAST("InvoiceDate" AS VARCHAR)), '%Y-%m-%d %H:%M:%S'),
-                            TRY_STRPTIME(TRIM(CAST("InvoiceDate" AS VARCHAR)), '%Y-%m-%d %H:%M'),
-                            TRY_STRPTIME(TRIM(CAST("InvoiceDate" AS VARCHAR)), '%m/%d/%Y %H:%M'),
-                            TRY_STRPTIME(TRIM(CAST("InvoiceDate" AS VARCHAR)), '%d/%m/%Y %H:%M'),
-                            TRY_CAST("InvoiceDate" AS TIMESTAMP)
-                        )
-                    END AS invoice_timestamp,
-                    TRY_CAST("Price" AS DOUBLE) AS unit_price,
-                    NULLIF(TRIM(CAST("Customer ID" AS VARCHAR)), '') AS customer_id,
-                    NULLIF(TRIM(CAST("Country" AS VARCHAR)), '') AS country
+                    invoice_no,
+                    stock_code,
+                    description,
+                    quantity,
+                    invoice_timestamp,
+                    unit_price,
+                    (quantity * unit_price)::DOUBLE PRECISION AS line_total,
+                    customer_id,
+                    country
                 FROM raw_transactions
+                WHERE invoice_no IS NOT NULL
+                  AND invoice_no NOT LIKE 'C%%'
+                  AND quantity > 0
+                  AND unit_price > 0
+                  AND invoice_timestamp IS NOT NULL;
+                """
             )
-            SELECT
-                invoice_no,
-                stock_code,
-                description,
-                quantity,
-                invoice_timestamp,
-                unit_price,
-                quantity * unit_price AS line_total,
-                customer_id,
-                country
-            FROM parsed
-            WHERE invoice_no NOT LIKE 'C%'
-              AND quantity > 0
-              AND unit_price > 0
-              AND invoice_timestamp IS NOT NULL;
-            """
-        )
 
-        con.execute(
-            """
-            CREATE OR REPLACE TABLE cancellations AS
-            WITH parsed AS (
+            cur.execute("DROP TABLE IF EXISTS cancellations CASCADE;")
+            cur.execute(
+                """
+                CREATE TABLE cancellations AS
                 SELECT
-                    TRIM(CAST("Invoice" AS VARCHAR)) AS invoice_no,
-                    TRIM(CAST("StockCode" AS VARCHAR)) AS stock_code,
-                    NULLIF(TRIM(CAST("Description" AS VARCHAR)), '') AS description,
-                    TRY_CAST("Quantity" AS BIGINT) AS quantity,
-                    CASE
-                        WHEN TRY_CAST(TRIM(CAST("InvoiceDate" AS VARCHAR)) AS DOUBLE) IS NOT NULL
-                            THEN CAST('1899-12-30' AS TIMESTAMP)
-                                 + (TRY_CAST(TRIM(CAST("InvoiceDate" AS VARCHAR)) AS DOUBLE) * INTERVAL '1 day')
-                        ELSE COALESCE(
-                            TRY_STRPTIME(TRIM(CAST("InvoiceDate" AS VARCHAR)), '%Y-%m-%d %H:%M:%S'),
-                            TRY_STRPTIME(TRIM(CAST("InvoiceDate" AS VARCHAR)), '%Y-%m-%d %H:%M'),
-                            TRY_STRPTIME(TRIM(CAST("InvoiceDate" AS VARCHAR)), '%m/%d/%Y %H:%M'),
-                            TRY_STRPTIME(TRIM(CAST("InvoiceDate" AS VARCHAR)), '%d/%m/%Y %H:%M'),
-                            TRY_CAST("InvoiceDate" AS TIMESTAMP)
-                        )
-                    END AS invoice_timestamp,
-                    TRY_CAST("Price" AS DOUBLE) AS unit_price,
-                    NULLIF(TRIM(CAST("Customer ID" AS VARCHAR)), '') AS customer_id,
-                    NULLIF(TRIM(CAST("Country" AS VARCHAR)), '') AS country
+                    invoice_no,
+                    stock_code,
+                    description,
+                    quantity,
+                    invoice_timestamp,
+                    unit_price,
+                    (quantity * unit_price)::DOUBLE PRECISION AS line_total,
+                    customer_id,
+                    country
                 FROM raw_transactions
-            )
-            SELECT
-                invoice_no,
-                stock_code,
-                description,
-                quantity,
-                invoice_timestamp,
-                unit_price,
-                quantity * unit_price AS line_total,
-                customer_id,
-                country
-            FROM parsed
-            WHERE invoice_no LIKE 'C%';
-            """
-        )
-
-        clean_rows = con.execute("SELECT COUNT(*) FROM clean_sales").fetchone()[0]
-        cancel_rows = con.execute("SELECT COUNT(*) FROM cancellations").fetchone()[0]
-        print(f"Clean sales row count: {clean_rows:,} | Cancellations row count: {cancel_rows:,}")
-
-        clean_csv = str(exports_dir / "clean_sales.csv").replace("'", "''")
-        cancel_csv = str(exports_dir / "cancellations.csv").replace("'", "''")
-        con.execute(f"COPY clean_sales TO '{clean_csv}' (HEADER, DELIMITER ',');")
-        con.execute(f"COPY cancellations TO '{cancel_csv}' (HEADER, DELIMITER ',');")
-        metrics_sql_path = Path(__file__).resolve().parent / "metrics_definitions.sql"
-        if metrics_sql_path.exists():
-            con.execute(metrics_sql_path.read_text(encoding="utf-8"))
-            overview = con.execute("SELECT * FROM kpi_overview").fetchone()
-            print(
-                "KPI overview -> "
-                f"revenue: {overview[0]:,.2f}, "
-                f"orders: {overview[1]:,}, "
-                f"units: {overview[2]:,}, "
-                f"AOV: {overview[3]:,.2f}, "
-                f"known-customer revenue: {overview[4]:,.2f}, "
-                f"unique customers: {overview[6]:,}"
+                WHERE invoice_no LIKE 'C%%';
+                """
             )
 
-            monthly_csv = str(exports_dir / "kpi_monthly_revenue.csv").replace("'", "''")
-            products_csv = str(exports_dir / "kpi_top_products.csv").replace("'", "''")
-            countries_csv = str(exports_dir / "kpi_top_countries.csv").replace("'", "''")
-            retention_csv = str(exports_dir / "kpi_customer_retention.csv").replace("'", "''")
-            clv_csv = str(exports_dir / "kpi_customer_clv.csv").replace("'", "''")
-            con.execute(f"COPY (SELECT * FROM kpi_monthly_revenue) TO '{monthly_csv}' (HEADER, DELIMITER ',');")
-            con.execute(f"COPY (SELECT * FROM kpi_top_products) TO '{products_csv}' (HEADER, DELIMITER ',');")
-            con.execute(f"COPY (SELECT * FROM kpi_top_countries) TO '{countries_csv}' (HEADER, DELIMITER ',');")
-            con.execute(f"COPY (SELECT * FROM kpi_customer_retention) TO '{retention_csv}' (HEADER, DELIMITER ',');")
-            con.execute(f"COPY (SELECT * FROM kpi_customer_clv) TO '{clv_csv}' (HEADER, DELIMITER ',');")
-        else:
-            print(f"Warning: {metrics_sql_path} not found; skipped KPI views and exports.")
+            cur.execute("SELECT COUNT(*) FROM clean_sales;")
+            clean_rows = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM cancellations;")
+            cancel_rows = cur.fetchone()[0]
+            print(f"Clean sales row count: {clean_rows:,} | Cancellations row count: {cancel_rows:,}")
 
-        print(f"Exported CSVs to {exports_dir}")
-    finally:
-        con.close()
+            export_query_to_csv(cur, "SELECT * FROM clean_sales;", exports_dir / "clean_sales.csv")
+            export_query_to_csv(cur, "SELECT * FROM cancellations;", exports_dir / "cancellations.csv")
+
+            metrics_sql_path = Path(__file__).resolve().parent / "metrics_definitions.sql"
+            if metrics_sql_path.exists():
+                cur.execute(metrics_sql_path.read_text(encoding="utf-8"))
+                cur.execute("SELECT * FROM kpi_overview;")
+                overview = cur.fetchone()
+                if overview:
+                    print(
+                        "KPI overview -> "
+                        f"revenue: {overview[0]:,.2f}, "
+                        f"orders: {overview[1]:,}, "
+                        f"units: {overview[2]:,}, "
+                        f"AOV: {overview[3]:,.2f}, "
+                        f"known-customer revenue: {overview[4]:,.2f}, "
+                        f"unique customers: {overview[6]:,}"
+                    )
+
+                export_query_to_csv(
+                    cur, "SELECT * FROM kpi_monthly_revenue;", exports_dir / "kpi_monthly_revenue.csv"
+                )
+                export_query_to_csv(
+                    cur, "SELECT * FROM kpi_top_products;", exports_dir / "kpi_top_products.csv"
+                )
+                export_query_to_csv(
+                    cur, "SELECT * FROM kpi_top_countries;", exports_dir / "kpi_top_countries.csv"
+                )
+                export_query_to_csv(
+                    cur, "SELECT * FROM kpi_customer_retention;", exports_dir / "kpi_customer_retention.csv"
+                )
+                export_query_to_csv(
+                    cur, "SELECT * FROM kpi_customer_clv;", exports_dir / "kpi_customer_clv.csv"
+                )
+            else:
+                print(f"Warning: {metrics_sql_path} not found; skipped KPI views and exports.")
+
+        conn.commit()
+
+    print(f"Exported CSVs to {exports_dir}")
 
 
 if __name__ == "__main__":
