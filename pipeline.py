@@ -1,13 +1,13 @@
 import csv
-from datetime import datetime, timedelta
 import os
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
 import kagglehub
 import openpyxl
 import psycopg
+from dotenv import load_dotenv
 
 
 def load_config() -> dict[str, str]:
