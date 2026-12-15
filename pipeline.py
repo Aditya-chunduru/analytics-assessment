@@ -166,7 +166,7 @@ def main() -> None:
                     description TEXT,
                     quantity BIGINT,
                     invoice_timestamp TIMESTAMP,
-                    unit_price DOUBLE PRECISION,
+                    unit_price NUMERIC(12, 4),
                     customer_id TEXT,
                     country TEXT
                 );
@@ -240,7 +240,32 @@ def main() -> None:
             cur.execute("DROP TABLE IF EXISTS clean_sales CASCADE;")
             cur.execute(
                 """
-                CREATE TABLE clean_sales AS
+                CREATE TABLE clean_sales (
+                    invoice_no TEXT NOT NULL CHECK (invoice_no NOT LIKE 'C%%'),
+                    stock_code TEXT,
+                    description TEXT,
+                    quantity BIGINT NOT NULL CHECK (quantity > 0),
+                    invoice_timestamp TIMESTAMP NOT NULL,
+                    unit_price NUMERIC(12, 4) NOT NULL CHECK (unit_price > 0),
+                    line_total NUMERIC(14, 4) NOT NULL CHECK (line_total > 0),
+                    customer_id TEXT,
+                    country TEXT
+                );
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO clean_sales (
+                    invoice_no,
+                    stock_code,
+                    description,
+                    quantity,
+                    invoice_timestamp,
+                    unit_price,
+                    line_total,
+                    customer_id,
+                    country
+                )
                 SELECT
                     invoice_no,
                     stock_code,
@@ -248,7 +273,7 @@ def main() -> None:
                     quantity,
                     invoice_timestamp,
                     unit_price,
-                    (quantity * unit_price)::DOUBLE PRECISION AS line_total,
+                    (quantity::NUMERIC * unit_price)::NUMERIC(14, 4) AS line_total,
                     customer_id,
                     country
                 FROM raw_transactions
@@ -263,7 +288,32 @@ def main() -> None:
             cur.execute("DROP TABLE IF EXISTS cancellations CASCADE;")
             cur.execute(
                 """
-                CREATE TABLE cancellations AS
+                CREATE TABLE cancellations (
+                    invoice_no TEXT NOT NULL CHECK (invoice_no LIKE 'C%%'),
+                    stock_code TEXT,
+                    description TEXT,
+                    quantity BIGINT,
+                    invoice_timestamp TIMESTAMP,
+                    unit_price NUMERIC(12, 4),
+                    line_total NUMERIC(14, 4),
+                    customer_id TEXT,
+                    country TEXT
+                );
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO cancellations (
+                    invoice_no,
+                    stock_code,
+                    description,
+                    quantity,
+                    invoice_timestamp,
+                    unit_price,
+                    line_total,
+                    customer_id,
+                    country
+                )
                 SELECT
                     invoice_no,
                     stock_code,
@@ -271,7 +321,7 @@ def main() -> None:
                     quantity,
                     invoice_timestamp,
                     unit_price,
-                    (quantity * unit_price)::DOUBLE PRECISION AS line_total,
+                    (quantity::NUMERIC * unit_price)::NUMERIC(14, 4) AS line_total,
                     customer_id,
                     country
                 FROM raw_transactions
