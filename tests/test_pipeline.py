@@ -2,7 +2,6 @@ import sqlite3
 from decimal import Decimal
 
 
-
 def test_cancellation_isolation_and_left_join():
     conn = sqlite3.connect(":memory:")
     try:
