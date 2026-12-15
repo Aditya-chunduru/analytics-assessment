@@ -1,8 +1,10 @@
+import csv
 import os
 from pathlib import Path
-import duckdb
 
 import kagglehub
+import openpyxl
+import psycopg
 from dotenv import load_dotenv
 
 
