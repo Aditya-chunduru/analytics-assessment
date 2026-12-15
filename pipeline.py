@@ -1,11 +1,11 @@
 import csv
 import os
-from pathlib import Path
-
-from dotenv import load_dotenv
 import kagglehub
 import openpyxl
 import psycopg
+from pathlib import Path
+
+from dotenv import load_dotenv
 
 
 def load_config() -> dict:
@@ -99,163 +99,162 @@ def main() -> None:
     insert_cols = ", ".join(f'"{c.replace(chr(34), chr(34)*2)}"' for c in headers)
     placeholders = ", ".join(["%s"] * len(headers))
 
-    with psycopg.connect(cfg["pg_dsn"]) as conn:
-        with conn.cursor() as cur:
-            cur.execute(f"DROP TABLE IF EXISTS raw_transactions CASCADE;")
-            cur.execute(f"CREATE TABLE raw_transactions ({quoted_cols});")
+    with psycopg.connect(cfg["pg_dsn"]) as conn, conn.cursor() as cur:
+        cur.execute("DROP TABLE IF EXISTS raw_transactions CASCADE;")
+        cur.execute(f"CREATE TABLE raw_transactions ({quoted_cols});")
 
-            if rows:
-                cur.executemany(
-                    f"INSERT INTO raw_transactions ({insert_cols}) VALUES ({placeholders});",
-                    rows,
-                )
-
-            cur.execute("SELECT COUNT(*) FROM raw_transactions;")
-            total_rows = cur.fetchone()[0]
-            print("Columns:", headers)
-            print(f"Raw row count: {total_rows:,}")
-
-            needed = {"Invoice", "Quantity", "Price", "Customer ID"}
-            if needed.issubset(set(headers)):
-                cur.execute(
-                    """
-                    SELECT
-                        COUNT(*) FILTER (WHERE TRIM("Invoice") LIKE 'C%%') AS cancellation_rows,
-                        COUNT(*) FILTER (
-                            WHERE "Quantity" IS NULL
-                               OR TRIM("Quantity") = ''
-                               OR TRIM("Quantity") !~ '^-?[0-9]+(\\.[0-9]+)?$'
-                               OR CAST(TRIM("Quantity") AS DOUBLE PRECISION) <= 0
-                        ) AS non_positive_or_bad_qty,
-                        COUNT(*) FILTER (
-                            WHERE "Price" IS NULL
-                               OR TRIM("Price") = ''
-                               OR TRIM("Price") !~ '^-?[0-9]+(\\.[0-9]+)?$'
-                               OR CAST(TRIM("Price") AS DOUBLE PRECISION) <= 0
-                        ) AS non_positive_or_bad_price,
-                        COUNT(*) FILTER (
-                            WHERE "Customer ID" IS NULL OR TRIM("Customer ID") = ''
-                        ) AS missing_customer_id
-                    FROM raw_transactions;
-                    """
-                )
-                audit = cur.fetchone()
-                print(
-                    "Audit summary -> "
-                    f"C-cancellations: {audit[0]:,}, "
-                    f"non-positive/bad Qty: {audit[1]:,}, "
-                    f"non-positive/bad Price: {audit[2]:,}, "
-                    f"missing Customer ID: {audit[3]:,}"
-                )
-
-            parsed_cte = """
-            WITH parsed AS (
-                SELECT
-                    TRIM("Invoice") AS invoice_no,
-                    TRIM("StockCode") AS stock_code,
-                    NULLIF(TRIM("Description"), '') AS description,
-                    CASE
-                        WHEN TRIM("Quantity") ~ '^-?[0-9]+$' THEN CAST(TRIM("Quantity") AS BIGINT)
-                        WHEN TRIM("Quantity") ~ '^-?[0-9]+\\.[0-9]+$' THEN CAST(CAST(TRIM("Quantity") AS DOUBLE PRECISION) AS BIGINT)
-                        ELSE NULL
-                    END AS quantity,
-                    CASE
-                        WHEN TRIM("InvoiceDate") ~ '^[0-9]+(\\.[0-9]+)?$'
-                            THEN TIMESTAMP '1899-12-30' + (CAST(TRIM("InvoiceDate") AS DOUBLE PRECISION) * INTERVAL '1 day')
-                        WHEN TRIM("InvoiceDate") ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}'
-                            THEN TO_TIMESTAMP(SUBSTRING(TRIM("InvoiceDate") FROM 1 FOR 19), 'YYYY-MM-DD HH24:MI:SS')
-                        WHEN TRIM("InvoiceDate") ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}$'
-                            THEN TO_TIMESTAMP(TRIM("InvoiceDate"), 'YYYY-MM-DD HH24:MI')
-                        WHEN TRIM("InvoiceDate") ~ '^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4} [0-9]{1,2}:[0-9]{2}'
-                            THEN TO_TIMESTAMP(TRIM("InvoiceDate"), 'MM/DD/YYYY HH24:MI')
-                        ELSE NULL
-                    END AS invoice_timestamp,
-                    CASE
-                        WHEN TRIM("Price") ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN CAST(TRIM("Price") AS NUMERIC(14, 4))
-                        ELSE NULL
-                    END AS unit_price,
-                    NULLIF(TRIM("Customer ID"), '') AS customer_id,
-                    NULLIF(TRIM("Country"), '') AS country
-                FROM raw_transactions
+        if rows:
+            cur.executemany(
+                f"INSERT INTO raw_transactions ({insert_cols}) VALUES ({placeholders});",
+                rows,
             )
+
+        cur.execute("SELECT COUNT(*) FROM raw_transactions;")
+        total_rows = cur.fetchone()[0]
+        print("Columns:", headers)
+        print(f"Raw row count: {total_rows:,}")
+
+        needed = {"Invoice", "Quantity", "Price", "Customer ID"}
+        if needed.issubset(set(headers)):
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE TRIM("Invoice") LIKE 'C%%') AS cancellation_rows,
+                    COUNT(*) FILTER (
+                        WHERE "Quantity" IS NULL
+                           OR TRIM("Quantity") = ''
+                           OR TRIM("Quantity") !~ '^-?[0-9]+(\\.[0-9]+)?$'
+                           OR CAST(TRIM("Quantity") AS DOUBLE PRECISION) <= 0
+                    ) AS non_positive_or_bad_qty,
+                    COUNT(*) FILTER (
+                        WHERE "Price" IS NULL
+                           OR TRIM("Price") = ''
+                           OR TRIM("Price") !~ '^-?[0-9]+(\\.[0-9]+)?$'
+                           OR CAST(TRIM("Price") AS DOUBLE PRECISION) <= 0
+                    ) AS non_positive_or_bad_price,
+                    COUNT(*) FILTER (
+                        WHERE "Customer ID" IS NULL OR TRIM("Customer ID") = ''
+                    ) AS missing_customer_id
+                FROM raw_transactions;
+                """
+            )
+            audit = cur.fetchone()
+            print(
+                "Audit summary -> "
+                f"C-cancellations: {audit[0]:,}, "
+                f"non-positive/bad Qty: {audit[1]:,}, "
+                f"non-positive/bad Price: {audit[2]:,}, "
+                f"missing Customer ID: {audit[3]:,}"
+            )
+
+        parsed_cte = """
+        WITH parsed AS (
+            SELECT
+                TRIM("Invoice") AS invoice_no,
+                TRIM("StockCode") AS stock_code,
+                NULLIF(TRIM("Description"), '') AS description,
+                CASE
+                    WHEN TRIM("Quantity") ~ '^-?[0-9]+$' THEN CAST(TRIM("Quantity") AS BIGINT)
+                    WHEN TRIM("Quantity") ~ '^-?[0-9]+\\.[0-9]+$' THEN CAST(CAST(TRIM("Quantity") AS DOUBLE PRECISION) AS BIGINT)
+                    ELSE NULL
+                END AS quantity,
+                CASE
+                    WHEN TRIM("InvoiceDate") ~ '^[0-9]+(\\.[0-9]+)?$'
+                        THEN TIMESTAMP '1899-12-30' + (CAST(TRIM("InvoiceDate") AS DOUBLE PRECISION) * INTERVAL '1 day')
+                    WHEN TRIM("InvoiceDate") ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}'
+                        THEN TO_TIMESTAMP(SUBSTRING(TRIM("InvoiceDate") FROM 1 FOR 19), 'YYYY-MM-DD HH24:MI:SS')
+                    WHEN TRIM("InvoiceDate") ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}$'
+                        THEN TO_TIMESTAMP(TRIM("InvoiceDate"), 'YYYY-MM-DD HH24:MI')
+                    WHEN TRIM("InvoiceDate") ~ '^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4} [0-9]{1,2}:[0-9]{2}'
+                        THEN TO_TIMESTAMP(TRIM("InvoiceDate"), 'MM/DD/YYYY HH24:MI')
+                    ELSE NULL
+                END AS invoice_timestamp,
+                CASE
+                    WHEN TRIM("Price") ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN CAST(TRIM("Price") AS NUMERIC(14, 4))
+                    ELSE NULL
+                END AS unit_price,
+                NULLIF(TRIM("Customer ID"), '') AS customer_id,
+                NULLIF(TRIM("Country"), '') AS country
+            FROM raw_transactions
+        )
+        """
+
+        cur.execute("DROP TABLE IF EXISTS clean_sales CASCADE;")
+        cur.execute(
+            f"""
+            CREATE TABLE clean_sales AS
+            {parsed_cte}
+            SELECT
+                invoice_no,
+                stock_code,
+                description,
+                quantity,
+                invoice_timestamp,
+                unit_price,
+                (quantity::NUMERIC * unit_price)::NUMERIC(14, 2) AS line_total,
+                customer_id,
+                country
+            FROM parsed
+            WHERE invoice_no NOT LIKE 'C%%'
+              AND quantity > 0
+              AND unit_price > 0
+              AND invoice_timestamp IS NOT NULL;
             """
+        )
 
-            cur.execute("DROP TABLE IF EXISTS clean_sales CASCADE;")
-            cur.execute(
-                f"""
-                CREATE TABLE clean_sales AS
-                {parsed_cte}
-                SELECT
-                    invoice_no,
-                    stock_code,
-                    description,
-                    quantity,
-                    invoice_timestamp,
-                    unit_price,
-                    (quantity::NUMERIC * unit_price)::NUMERIC(14, 2) AS line_total,
-                    customer_id,
-                    country
-                FROM parsed
-                WHERE invoice_no NOT LIKE 'C%%'
-                  AND quantity > 0
-                  AND unit_price > 0
-                  AND invoice_timestamp IS NOT NULL;
-                """
+        cur.execute("DROP TABLE IF EXISTS cancellations CASCADE;")
+        cur.execute(
+            f"""
+            CREATE TABLE cancellations AS
+            {parsed_cte}
+            SELECT
+                invoice_no,
+                stock_code,
+                description,
+                quantity,
+                invoice_timestamp,
+                unit_price,
+                (quantity::NUMERIC * unit_price)::NUMERIC(14, 2) AS line_total,
+                customer_id,
+                country
+            FROM parsed
+            WHERE invoice_no LIKE 'C%%';
+            """
+        )
+
+        cur.execute("SELECT COUNT(*) FROM clean_sales;")
+        clean_rows = cur.fetchone()[0]
+        cur.execute("SELECT COUNT(*) FROM cancellations;")
+        cancel_rows = cur.fetchone()[0]
+        print(f"Clean sales row count: {clean_rows:,} | Cancellations row count: {cancel_rows:,}")
+
+        export_query_to_csv(cur, "SELECT * FROM clean_sales;", exports_dir / "clean_sales.csv")
+        export_query_to_csv(cur, "SELECT * FROM cancellations;", exports_dir / "cancellations.csv")
+
+        metrics_sql_path = Path(__file__).resolve().parent / "metrics_definitions.sql"
+        if metrics_sql_path.exists():
+            cur.execute(metrics_sql_path.read_text(encoding="utf-8"))
+            cur.execute("SELECT * FROM kpi_overview;")
+            overview = cur.fetchone()
+            print(
+                "KPI overview -> "
+                f"revenue: {overview[0]:,.2f}, "
+                f"orders: {overview[1]:,}, "
+                f"units: {overview[2]:,}, "
+                f"AOV: {overview[3]:,.2f}, "
+                f"known-customer revenue: {overview[4]:,.2f}, "
+                f"unique customers: {overview[6]:,}"
             )
 
-            cur.execute("DROP TABLE IF EXISTS cancellations CASCADE;")
-            cur.execute(
-                f"""
-                CREATE TABLE cancellations AS
-                {parsed_cte}
-                SELECT
-                    invoice_no,
-                    stock_code,
-                    description,
-                    quantity,
-                    invoice_timestamp,
-                    unit_price,
-                    (quantity::NUMERIC * unit_price)::NUMERIC(14, 2) AS line_total,
-                    customer_id,
-                    country
-                FROM parsed
-                WHERE invoice_no LIKE 'C%%';
-                """
-            )
+            export_query_to_csv(cur, "SELECT * FROM kpi_monthly_revenue;", exports_dir / "kpi_monthly_revenue.csv")
+            export_query_to_csv(cur, "SELECT * FROM kpi_top_products;", exports_dir / "kpi_top_products.csv")
+            export_query_to_csv(cur, "SELECT * FROM kpi_top_countries;", exports_dir / "kpi_top_countries.csv")
+            export_query_to_csv(cur, "SELECT * FROM kpi_customer_retention;", exports_dir / "kpi_customer_retention.csv")
+            export_query_to_csv(cur, "SELECT * FROM kpi_customer_clv;", exports_dir / "kpi_customer_clv.csv")
+        else:
+            print(f"Warning: {metrics_sql_path} not found; skipped KPI views and exports.")
 
-            cur.execute("SELECT COUNT(*) FROM clean_sales;")
-            clean_rows = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM cancellations;")
-            cancel_rows = cur.fetchone()[0]
-            print(f"Clean sales row count: {clean_rows:,} | Cancellations row count: {cancel_rows:,}")
-
-            export_query_to_csv(cur, "SELECT * FROM clean_sales;", exports_dir / "clean_sales.csv")
-            export_query_to_csv(cur, "SELECT * FROM cancellations;", exports_dir / "cancellations.csv")
-
-            metrics_sql_path = Path(__file__).resolve().parent / "metrics_definitions.sql"
-            if metrics_sql_path.exists():
-                cur.execute(metrics_sql_path.read_text(encoding="utf-8"))
-                cur.execute("SELECT * FROM kpi_overview;")
-                overview = cur.fetchone()
-                print(
-                    "KPI overview -> "
-                    f"revenue: {overview[0]:,.2f}, "
-                    f"orders: {overview[1]:,}, "
-                    f"units: {overview[2]:,}, "
-                    f"AOV: {overview[3]:,.2f}, "
-                    f"known-customer revenue: {overview[4]:,.2f}, "
-                    f"unique customers: {overview[6]:,}"
-                )
-
-                export_query_to_csv(cur, "SELECT * FROM kpi_monthly_revenue;", exports_dir / "kpi_monthly_revenue.csv")
-                export_query_to_csv(cur, "SELECT * FROM kpi_top_products;", exports_dir / "kpi_top_products.csv")
-                export_query_to_csv(cur, "SELECT * FROM kpi_top_countries;", exports_dir / "kpi_top_countries.csv")
-                export_query_to_csv(cur, "SELECT * FROM kpi_customer_retention;", exports_dir / "kpi_customer_retention.csv")
-                export_query_to_csv(cur, "SELECT * FROM kpi_customer_clv;", exports_dir / "kpi_customer_clv.csv")
-            else:
-                print(f"Warning: {metrics_sql_path} not found; skipped KPI views and exports.")
-
-            print(f"Exported CSVs to {exports_dir}")
+        print(f"Exported CSVs to {exports_dir}")
 
 
 if __name__ == "__main__":
