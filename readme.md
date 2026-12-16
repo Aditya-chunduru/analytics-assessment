@@ -1,0 +1,179 @@
+# Retail Sales & Customer Retention Analytics Pipeline
+
+An end-to-end retail data engineering and analytics pipeline built with **Python**, **PostgreSQL**, **SQL**, and **Power BI** on a hardened **Ubuntu Server LTS** host. The project ingests raw online retail transaction records, separates cancellations and non-positive adjustments from valid sales for auditability, calculates core revenue and retention KPIs in PostgreSQL, and presents the results in a single-page Power BI report (`dashboard.pdf`).
+
+---
+
+## Repository Structure
+
+```text
+analytics-assessment/
+├── .github/
+│   └── workflows/
+│       └── ci.yml              # GitHub Actions CI workflow (secret check, Ruff, pytest)
+├── tests/
+│   └── test_pipeline.py        # Unit tests with sqlite3 & Decimal assertions
+├── README.md                   # Project overview, verified results, and setup instructions
+├── pipeline.py                 # Data ingestion, cleaning, and PostgreSQL table/CSV generation
+├── metrics_definitions.sql     # SQL definitions for clean sales, cancellations, and KPIs
+├── metrics_documentation.md    # Metric formulas, business rules, and analytical assumptions
+├── requirements.txt            # Python package dependencies
+├── dashboard.pdf               # Single-page exported Power BI dashboard
+├── exports/                    # Generated CSV exports (excluded via .gitignore)
+├── .env.example                # Environment configuration template
+└── .gitignore                  # Excludes local .env, .venv/, and generated exports
+
+```
+
+## Architecture & Data Model
+
+```text
+[Raw Retail Data: online_retail_II.xlsx via kagglehub]
+       │
+       ▼
+  pipeline.py (Python ingestion via openpyxl, validation & partitioning)
+       │
+       ├──► PostgreSQL (via psycopg[binary] on Ubuntu Server LTS)
+       │       ├── clean_sales           (530,105 reconciled valid sales rows; NUMERIC & CHECK constraints)
+       │       ├── cancellations         (9,288 isolated cancellation/adjustment rows)
+       │       └── KPI Views             (6 analytical views in metrics_definitions.sql)
+       │
+       ├──► CSV Exports (exports/*.csv — generated locally, excluded via .gitignore)
+       │
+       ▼
+  Power BI (.pbix) ──► dashboard.pdf (Single-page executive summary)
+```
+
+## Data Model Decisions & Trade-Offs
+
+Isolating Cancellations Instead of Hard-Deleting: Partitioning cancellation invoices and non-positive rows into `cancellations` (`9,288` rows in the Ubuntu PostgreSQL run) rather than deleting them prevents revenue and order inflation in `clean_sales` while preserving full auditability for return/adjustment analysis.
+
+PostgreSQL Over DuckDB: Replaced DuckDB across `pipeline.py`, `requirements.txt`, and `tests/test_pipeline.py` with PostgreSQL (`psycopg[binary]`) and standard-library `sqlite3` in unit tests, eliminating prebuilt binary CPU-instruction issues on the Linux VM and establishing a production-style relational store with explicit `NUMERIC(12, 4)` / `NUMERIC(14, 4)` types, `NOT NULL` rules, and `CHECK` constraints.
+
+Cohort Retention End-of-Window Censoring: Monthly retention drops at the end of the dataset observation window because no subsequent period exists past the end of the window to observe repeat activity—a standard right-censoring behavior that is documented rather than artificially smoothed.
+
+Single-Page Power BI Summary: Consolidating KPI cards, trend visuals, top products, and country breakdown onto one page (`dashboard.pdf`) keeps executive reporting scannable at the trade-off of limiting deep multi-page drill-downs in the static PDF export.
+
+## SQL KPI Layer & Design Choices (`metrics_definitions.sql`)
+
+Analytical views (`kpi_overview`, `kpi_monthly_revenue`, `kpi_top_products`, `kpi_top_countries`, `kpi_customer_retention`, and `kpi_customer_clv`) sit on top of `clean_sales` so business logic lives in SQL rather than inside individual Power BI visuals:
+
+* **Order-Level AOV (`COUNT(DISTINCT invoice_no)`):** Divides revenue by distinct invoices rather than total row counts (since one invoice spans multiple line items), wrapped in `NULLIF(..., 0)` to guard against divide-by-zero errors.
+
+* **Guest Checkouts vs. Customer Metrics:** `NULL` `customer_id` rows count toward gross revenue and order totals in `kpi_overview`, but are filtered out (`WHERE customer_id IS NOT NULL`) in `kpi_customer_retention` and `kpi_customer_clv` so anonymous checkouts do not merge into one synthetic customer.
+
+* **Month-over-Month Retention (`LEFT JOIN` + `DISTINCT`):** Self-joins monthly active customers to the following month using a `LEFT JOIN` so non-returning customers remain in the denominator rather than being dropped—preserving baseline counts and exposing window-end right-censoring.
+
+* **Product & Window Accuracy:** `kpi_top_products` groups strictly by `stock_code` using `MAX(description)` to prevent splitting products with minor description text differences, and `kpi_customer_clv` reports observed revenue strictly within the dataset window.
+
+## Data Hygiene & Cleaning Rules
+
+Raw retail datasets include cancellation invoices and non-positive adjustments that distort net sales and order counts if aggregated directly. `pipeline.py` partitions incoming records from `online_retail_II.xlsx` (`541,910` raw rows) into two mutually exclusive tables inside PostgreSQL (and exports corresponding CSVs to `exports/`):
+
+`clean_sales` (`530,105` reconciled rows): Excludes cancellation invoices and non-positive/invalid rows while enforcing explicit `NUMERIC(12, 4)` / `NUMERIC(14, 4)` decimal types, `NOT NULL` rules, and `CHECK` constraints.
+
+`cancellations` (`9,288` isolated rows): Isolates cancellation and adjustment lines into `cancellations` (`exports/`) so return activity remains auditable without reducing valid sales totals.
+
+### Audit Summary (Ubuntu Server LTS PostgreSQL Run)
+
+* **Raw Rows Ingested:** `541,910` rows read from `online_retail_II.xlsx` via `kagglehub` and `openpyxl`.
+* **Clean Sales (`clean_sales`):** `530,105` reconciled rows retained.
+* **Cancellations (`cancellations`):** `9,288` rows isolated for auditability.
+* **Repository Exclusions (`.gitignore`):** `.env`, `.venv/`, and `exports/` are excluded from Git and verified via CI secret-hygiene checks.
+
+## Key Metrics & Verified Results
+
+All headline figures below are verified directly from the end-to-end `pipeline.py` run against PostgreSQL on the Ubuntu Server LTS VM:
+
+| Metric | Verified Value | Definition / Calculation |
+| :--- | :--- | :--- |
+| **Total Reconciled Revenue** | **\$10,666,702.54** | Reconciled valid revenue across `clean_sales` |
+| **Known-Customer Revenue** | **\$8,911,425.90** | Revenue across identified customers (`customer_id IS NOT NULL`) |
+| **Unique Identified Customers** | **4,338** | Distinct non-null `customer_id` count in `clean_sales` |
+| **Total Valid Orders** | **19,960** | Distinct valid `invoice_no` count in `clean_sales` |
+| **Clean Sales Rows (`clean_sales`)** | **530,105** | Reconciled rows with strict `NUMERIC` & `CHECK` constraints |
+| **Isolated Cancellations (`cancellations`)** | **9,288** | Total rows isolated in `cancellations` (`exports/`) |
+
+## Host Security & CI/CD Baseline
+
+UFW Firewall: Active with default-deny incoming and default-allow outgoing policies; only `OpenSSH` (`22/tcp` IPv4 and IPv6) permitted.
+
+SSH Hardening: `/etc/ssh/sshd_config.d/99-hardening.conf` enforces `PermitRootLogin no`, `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PubkeyAuthentication yes`, `MaxAuthTries 3`, and `X11Forwarding no`, validated with `sshd -t`.
+
+Fail2ban & GitHub Actions CI: Fail2ban `sshd` jail (`backend = systemd`, `maxretry = 4`, `findtime = 10m`, `bantime = 1h`) is active alongside `.github/workflows/ci.yml` running secret-hygiene checks, `ruff check .`, and `pytest -q` on `v7` actions (`actions/checkout@v7`, `actions/setup-python@v7`).
+
+Power BI Dashboard (dashboard.pdf)
+
+The single-page executive report (`dashboard.pdf`) surfaces the analytical layer through:
+
+Interactive Slicers: Year / Month hierarchy filter and Country filter for dynamic cross-filtering.
+
+Data Hygiene Annotation: Explicit note documenting the exclusion of cancellation and non-positive adjustment rows into `cancellations` and `exports/`.
+
+Executive KPI Cards: Headline revenue, order value, customer metrics, and retention summary.
+
+Visual Breakdowns:
+
+Net Valid Revenue by Year and Month (column chart)
+
+Customer Retention Rate by Cohort Month (line chart)
+
+Top 10 Products by Net Valid Revenue (horizontal bar chart)
+
+Country Breakdown Table (Country, Net Valid Revenue, and Total Orders)
+
+Quickstart & Verification
+
+## Configure environment (optional):
+
+```text
+
+cp .env.example .env
+
+```
+
+## Install Dependencies:
+
+```text
+
+pip install -r requirements.txt
+
+```
+
+## Run the pipeline to build PostgreSQL tables, views, and CSV exports:
+
+```text
+
+python pipeline.py
+
+```
+
+## Verify tests, linter, and host security services
+
+```text
+pytest -q && ruff check . && systemctl is-active postgresql ssh && sudo ufw status && sudo fail2ban-client status sshd
+
+```
+
+## How to Refresh the Dashboard
+
+Re-run the data pipeline: Execute `python pipeline.py` (and apply any SQL updates from `metrics_definitions.sql`) so PostgreSQL tables, views, and exported CSVs in `exports/` reflect the latest data.
+
+Clear active filters in Power BI: Open the `.pbix` report in Power BI Desktop and clear any active selections on the Year / Month or Country slicers (and confirm no leftover visual-level filters remain on KPI cards).
+
+Refresh visuals: Click **Refresh** on the **Home** ribbon in Power BI Desktop to pull updated data into all visuals.
+
+Save and re-export PDF: Save the `.pbix` file (`Ctrl + S`), then select **File → Export → Export to PDF** to overwrite `dashboard.pdf` and verify the exported single-page layout.
+
+## What Was Deferred (Out of Scope / Excluded from Repo)
+
+* **Full-System AIDE Baseline Scan:** Halted `aideinit` after 8+ minutes of single-threaded OS-wide hashing and removed `/var/lib/aide/aide.db.new` in favor of keeping UFW, key-only SSH, and Fail2ban active.
+* **Multi-Page Drill-Down Views & Custom Visual Styling in Power BI:** Deferred secondary drill-through pages, cosmetic theme polish, and extra chart types in favor of a single-page executive summary (`dashboard.pdf`).
+* **Live Power BI Service Publishing (`dashboard_link.txt`):** Deferred publishing to a cloud workspace and sharing a live link in favor of exporting a static, self-contained single-page `dashboard.pdf`.
+* **Tracking Heavy Binary & Generated Artifacts in Git:** Excluded `.env`, `.venv/`, and `exports/` from version control via `.gitignore` so the repository stays lightweight and reproducible from `pipeline.py` and `metrics_definitions.sql`.
+
+## What I Could Add With More Time
+
+* **Automated CD & Self-Hosted Runner:** Register a self-hosted GitHub Actions runner on the Ubuntu Server LTS VM and add a `deploy` job in `.github/workflows/ci.yml` to pull `origin/main`, sync dependencies, and verify PostgreSQL and service health after CI passes.
+* **Statistical Analysis (R):** Build on top of the `clean_sales` PostgreSQL table/exports to move beyond descriptive KPIs—such as analyzing order-value distributions and outliers, modeling cohort retention curves, and testing whether month-over-month retention shifts are statistically significant.
+* **Scoped File Integrity Monitoring:** Revisit integrity checks using a lightweight, scoped configuration targeting critical security configs and repository assets rather than full-OS scanning.
