@@ -1,4 +1,4 @@
-name: Data Pipeline CI
+name: Data Pipeline CI/CD
 
 on:
   push:
@@ -46,3 +46,55 @@ jobs:
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY || 'ci_test_key' }}
         run: |
           pytest -v
+
+  deploy:
+    name: Deploy & Verify on Ubuntu VM
+    needs: validate-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: self-hosted
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+
+    steps:
+      - name: Pull latest code and sync dependencies
+        run: |
+          set -euo pipefail
+          cd "/home/one-winged-adi/analytics-assessment"
+
+          echo "==> Fetching latest main branch..."
+          git fetch origin main
+          git reset --hard origin/main
+
+          echo "==> Updating Python virtual environment..."
+          if [ -d ".venv" ]; then
+            source .venv/bin/activate
+          elif [ -d "venv" ]; then
+            source venv/bin/activate
+          fi
+
+          if [ -f "requirements.txt" ]; then
+            python -m pip install --upgrade pip --quiet
+            pip install -r requirements.txt --quiet
+          fi
+
+      - name: Post-deployment service and hardening verification
+        run: |
+          set -euo pipefail
+
+          echo "==> Checking PostgreSQL service..."
+          systemctl is-active --quiet postgresql
+          pg_isready -q
+
+          echo "==> Checking Fail2ban service & sshd jail..."
+          systemctl is-active --quiet fail2ban
+          sudo -n fail2ban-client status sshd > /dev/null
+
+          echo "==> Checking UFW firewall status..."
+          sudo -n ufw status | grep -q "Status: active"
+
+          echo "==> Confirming SSH password auth is disabled..."
+          sudo -n sshd -T | grep -q "^passwordauthentication no$"
+
+          echo "==> All post-deployment service and hardening checks passed."
+
