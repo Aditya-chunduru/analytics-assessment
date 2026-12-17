@@ -94,7 +94,9 @@ jobs:
           sudo -n ufw status | grep -q "Status: active"
 
           echo "==> Confirming SSH password auth is disabled..."
-          sudo -n sshd -T | grep -q "^passwordauthentication no$"
+          auth_setting="$(sudo -n sshd -T | grep -i "^passwordauthentication" || true)"
+          echo "$auth_setting" | grep -qi "^passwordauthentication no$"
+
 
           echo "==> All post-deployment service and hardening checks passed."
 
