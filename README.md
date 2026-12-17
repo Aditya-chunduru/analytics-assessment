@@ -1,6 +1,6 @@
 # Retail Sales & Customer Retention Analytics Pipeline
 
-An end-to-end retail data engineering and analytics pipeline built with **Python**, **PostgreSQL**, **SQL**, and **Power BI** on a hardened **Ubuntu Server LTS** host. The project ingests raw online retail transaction records, separates cancellations and non-positive adjustments from valid sales for auditability, calculates core revenue and retention KPIs in PostgreSQL, deploys updates automatically via a self-hosted GitHub Actions runner, and presents the results in a single-page Power BI report (`dashboard.pdf`).
+An end-to-end retail data engineering and analytics pipeline built with **Python**, **PostgreSQL**, **SQL**, and **Power BI** on a hardened **Ubuntu Server LTS** host. The project ingests raw online retail transaction records, isolates cancellation invoices (`C%`) and filters non-positive/invalid rows from valid sales for auditability, calculates core revenue and retention KPIs in PostgreSQL, deploys updates automatically via a self-hosted GitHub Actions runner, and presents the results in a single-page Power BI report (`dashboard.pdf`).
 
 ---
 
@@ -27,15 +27,17 @@ analytics-assessment/
 ## Architecture & Data Model
 
 ```text
-[Raw Retail Data: online_retail_II.xlsx via kagglehub]
+[Raw Retail Data: KAGGLE_DATASET via kagglehub (default: lakshmi25npathi/online-retail-dataset)]
        │
        ▼
-  pipeline.py (Python ingestion via openpyxl, validation & partitioning)
+  pipeline.py (Python ingestion via openpyxl/csv, validation & partitioning)
        │
        ├──► PostgreSQL (via psycopg[binary] on Ubuntu Server LTS)
-       │       ├── clean_sales           (530,105 reconciled valid sales rows; NUMERIC & CHECK constraints)
-       │       ├── cancellations         (9,288 isolated cancellation/adjustment rows)
+       │       ├── raw_transactions      (All ingested rows, including non-C invalid/non-positive rows)
+       │       ├── clean_sales           (Valid sales rows; NUMERIC & CHECK constraints)
+       │       ├── cancellations         (Cancellation invoices where invoice_no LIKE 'C%')
        │       └── KPI Views             (6 analytical views in metrics_definitions.sql)
+
        │
        ├──► CSV Exports (exports/*.csv — generated locally, excluded via .gitignore)
        │
@@ -45,7 +47,8 @@ analytics-assessment/
 
 ## Data Model Decisions & Trade-Offs
 
-Isolating Cancellations Instead of Hard-Deleting: Partitioning cancellation invoices and non-positive rows into `cancellations` (`9,288` rows in the Ubuntu PostgreSQL run) rather than deleting them prevents revenue and order inflation in `clean_sales` while preserving full auditability for return/adjustment analysis.
+Isolating Cancellations Instead of Hard-Deleting: Partitioning cancellation invoices (`invoice_no LIKE 'C%'`) into `cancellations` (`9,288` rows in the verified Ubuntu PostgreSQL run) rather than deleting them prevents revenue and order inflation in `clean_sales` while preserving full auditability for return analysis. Non-`C` rows with non-positive quantities/prices or missing timestamps are excluded from `clean_sales` and retained in `raw_transactions`.
+
 
 PostgreSQL Over DuckDB: Replaced DuckDB across `pipeline.py`, `requirements.txt`, and `tests/test_pipeline.py` with PostgreSQL (`psycopg[binary]`) and standard-library `sqlite3` in unit tests, eliminating prebuilt binary CPU-instruction issues on the Linux VM and establishing a production-style relational store with explicit `NUMERIC(12, 4)` / `NUMERIC(14, 4)` types, `NOT NULL` rules, and `CHECK` constraints.
 
@@ -67,22 +70,27 @@ Analytical views (`kpi_overview`, `kpi_monthly_revenue`, `kpi_top_products`, `kp
 
 ## Data Hygiene & Cleaning Rules
 
-Raw retail datasets include cancellation invoices and non-positive adjustments that distort net sales and order counts if aggregated directly. `pipeline.py` partitions incoming records from `online_retail_II.xlsx` (`541,910` raw rows) into two mutually exclusive tables inside PostgreSQL (and exports corresponding CSVs to `exports/`):
+`pipeline.py` downloads `KAGGLE_DATASET` (defaulting to `lakshmi25npathi/online-retail-dataset`), dynamically selects the largest `.xlsx` or `.csv` file in the download directory, and loads every row into `raw_transactions`. From there, records are separated into PostgreSQL tables (and exported to `exports/`):
 
-`clean_sales` (`530,105` reconciled rows): Excludes cancellation invoices and non-positive/invalid rows while enforcing explicit `NUMERIC(12, 4)` / `NUMERIC(14, 4)` decimal types, `NOT NULL` rules, and `CHECK` constraints.
+`clean_sales`: Retains rows where `invoice_no IS NOT NULL`, `invoice_no NOT LIKE 'C%'`, `quantity > 0`, `unit_price > 0`, and `invoice_timestamp IS NOT NULL`, enforcing explicit `NUMERIC(12, 4)` / `NUMERIC(14, 4)` decimal types, `NOT NULL` rules, and `CHECK` constraints.
 
-`cancellations` (`9,288` isolated rows): Isolates cancellation and adjustment lines into `cancellations` (`exports/`) so return activity remains auditable without reducing valid sales totals.
+`cancellations`: Isolates cancellation invoices matching `invoice_no LIKE 'C%'` so return activity remains auditable without distorting valid sales totals. Non-`C` rows with non-positive quantities/prices or missing invoice metadata are excluded from `clean_sales` and remain in `raw_transactions`.
 
-### Audit Summary (Ubuntu Server LTS PostgreSQL Run)
+
+### Audit Summary (Verified Ubuntu Server LTS PostgreSQL Run)
 
 * **Raw Rows Ingested:** `541,910` rows read from `online_retail_II.xlsx` via `kagglehub` and `openpyxl`.
 * **Clean Sales (`clean_sales`):** `530,105` reconciled rows retained.
-* **Cancellations (`cancellations`):** `9,288` rows isolated for auditability.
+* **Cancellations (`cancellations`):** `9,288` `C%` cancellation rows isolated for auditability.
+* **Remaining Excluded Rows:** Retained in `raw_transactions` only (non-`C` rows failing quantity, price, or timestamp checks).
 * **Repository Exclusions (`.gitignore`):** `.env`, `.venv/`, and `exports/` are excluded from Git and verified via CI secret-hygiene checks.
+
+
 
 ## Key Metrics & Verified Results
 
-All headline figures below are verified directly from the end-to-end `pipeline.py` run against PostgreSQL on the Ubuntu Server LTS VM:
+The figures below reflect a verified end-to-end `pipeline.py` run against PostgreSQL on the Ubuntu Server LTS VM (values will vary if the upstream dataset changes):
+
 
 | Metric | Verified Value | Definition / Calculation |
 | :--- | :--- | :--- |
@@ -91,7 +99,8 @@ All headline figures below are verified directly from the end-to-end `pipeline.p
 | **Unique Identified Customers** | **4,338** | Distinct non-null `customer_id` count in `clean_sales` |
 | **Total Valid Orders** | **19,960** | Distinct valid `invoice_no` count in `clean_sales` |
 | **Clean Sales Rows (`clean_sales`)** | **530,105** | Reconciled rows with strict `NUMERIC` & `CHECK` constraints |
-| **Isolated Cancellations (`cancellations`)** | **9,288** | Total rows isolated in `cancellations` (`exports/`) |
+| **Isolated Cancellations (`cancellations`)** | **9,288** | Rows matching `invoice_no LIKE 'C%'` |
+
 
 ## Host Security & CI/CD Baseline
 
@@ -99,15 +108,16 @@ UFW Firewall: Active with default-deny incoming and default-allow outgoing polic
 
 SSH Hardening: `/etc/ssh/sshd_config.d/50-cloud-init.conf` and `/etc/ssh/sshd_config.d/99-hardening.conf` enforce `PasswordAuthentication no` alongside `PermitRootLogin no`, `KbdInteractiveAuthentication no`, `PubkeyAuthentication yes`, `MaxAuthTries 3`, and `X11Forwarding no`, validated with `sshd -t`.
 
-Fail2ban & GitHub Actions CI/CD: Fail2ban `sshd` jail (`backend = systemd`, `maxretry = 4`, `findtime = 10m`, `bantime = 1h`) is active alongside `.github/workflows/ci.yml`, which runs secret-hygiene checks, `ruff check .`, and `pytest -v` on `ubuntu-latest` (`actions/checkout@v7`, `actions/setup-python@v7`), followed by a `deploy` job on a background self-hosted runner (`ubuntu-server-lts`) that fetches and resets `/home/one-winged-adi/analytics-assessment` to `origin/main`, syncs dependencies, and verifies PostgreSQL, Fail2ban, UFW, and effective `sshd -T` settings via a scoped passwordless `sudoers` rule (`/etc/sudoers.d/ci-verify`) without exposing SSH ports or storing private keys in GitHub secrets.
+Fail2ban & GitHub Actions CI/CD: Fail2ban `sshd` jail (`backend = systemd`, `maxretry = 4`, `findtime = 10m`, `bantime = 1h`) is active alongside `.github/workflows/ci.yml`, which runs secret-hygiene checks, `ruff check .`, and `pytest -v` on `ubuntu-latest`, followed by a `deploy` job on a background self-hosted runner (`ubuntu-server-lts`) that fetches and resets `/home/one-winged-adi/analytics-assessment` to `origin/main`, syncs dependencies, and verifies PostgreSQL, Fail2ban, UFW, and effective `sshd -T` settings via a scoped passwordless `sudoers` rule (`/etc/sudoers.d/ci-verify`) without exposing SSH ports or storing private keys in GitHub secrets.
 
-Power BI Dashboard (dashboard.pdf)
+
+ ## Power BI Dashboard (dashboard.pdf)
 
 The single-page executive report (`dashboard.pdf`) surfaces the analytical layer through:
 
 Interactive Slicers: Year / Month hierarchy filter and Country filter for dynamic cross-filtering.
 
-Data Hygiene Annotation: Explicit note documenting the exclusion of cancellation and non-positive adjustment rows into `cancellations` and `exports/`.
+Data Hygiene Annotation: exclusion of cancellation invoices (cancellations) and non-positive/invalid rows (retained in raw_transactions) from clean_sales.
 
 Executive KPI Cards: Headline revenue, order value, customer metrics, and retention summary.
 
@@ -121,27 +131,27 @@ Top 10 Products by Net Valid Revenue (horizontal bar chart)
 
 Country Breakdown Table (Country, Net Valid Revenue, and Total Orders)
 
-Quickstart & Verification
+## Quickstart & Verification
 
-## Configure environment (optional):
+### Configure environment (optional):
 
 ```text
 cp .env.example .env
 ```
 
-## Install Dependencies:
+### Install Dependencies:
 
 ```text
 pip install -r requirements.txt
 ```
 
-## Run the pipeline to build PostgreSQL tables, views, and CSV exports:
+### Run the pipeline to build PostgreSQL tables, views, and CSV exports:
 
 ```text
 python pipeline.py
 ```
 
-## Verify tests, linter, and host security services
+### Verify tests, linter, and host security services
 
 ```text
 pytest -q && ruff check . && systemctl is-active postgresql ssh && sudo ufw status && sudo fail2ban-client status sshd
