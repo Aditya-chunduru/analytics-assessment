@@ -10,7 +10,7 @@ An end-to-end retail data engineering and analytics pipeline built with **Python
 analytics-assessment/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml              # GitHub Actions CI/CD workflow (secret check, Ruff, pytest, self-hosted deploy & verify)
+│       └── ci.yml              # GitHub Actions CI/CD (secret check, Ruff, pytest, deploy, verify, rollback & alert)
 ├── tests/
 │   └── test_pipeline.py        # Unit tests with sqlite3 & Decimal assertions
 ├── README.md                   # Project overview, verified results, and setup instructions
@@ -108,8 +108,7 @@ UFW Firewall: Active with default-deny incoming and default-allow outgoing polic
 
 SSH Hardening: `/etc/ssh/sshd_config.d/50-cloud-init.conf` and `/etc/ssh/sshd_config.d/99-hardening.conf` enforce `PasswordAuthentication no` alongside `PermitRootLogin no`, `KbdInteractiveAuthentication no`, `PubkeyAuthentication yes`, `MaxAuthTries 3`, and `X11Forwarding no`, validated with `sshd -t`.
 
-Fail2ban & GitHub Actions CI/CD: Fail2ban `sshd` jail (`backend = systemd`, `maxretry = 4`, `findtime = 10m`, `bantime = 1h`) is active alongside `.github/workflows/ci.yml`, which runs secret-hygiene checks, `ruff check .`, and `pytest -v` on `ubuntu-latest`, followed by a `deploy` job on a background self-hosted runner (`ubuntu-server-lts`) that fetches and resets `/home/one-winged-adi/analytics-assessment` to `origin/main`, syncs dependencies, and verifies PostgreSQL, Fail2ban, UFW, and effective `sshd -T` settings via a scoped passwordless `sudoers` rule (`/etc/sudoers.d/ci-verify`) without exposing SSH ports or storing private keys in GitHub secrets.
-
+Fail2ban & GitHub Actions CI/CD: Fail2ban sshd jail (backend = systemd, maxretry = 4, findtime = 10m, bantime = 1h) is active alongside .github/workflows/ci.yml, which runs secret-hygiene checks, ruff check ., and pytest -v on ubuntu-latest, followed by a deploy job on a background self-hosted runner (ubuntu-server-lts). Before syncing /home/one-winged-adi/analytics-assessment to origin/main, the job records the current known-good commit SHA (pre_deploy), updates dependencies, and verifies PostgreSQL, Fail2ban, UFW, and effective sshd -T settings via a scoped passwordless sudoers rule (/etc/sudoers.d/ci-verify) without exposing SSH ports or storing private keys in GitHub secrets. If deployment or verification fails, a failure() block automatically rolls the repository and Python virtualenv back to the previous commit SHA and sends an alert via the optional ALERT_WEBHOOK_URL repository secret.
 
  ## Power BI Dashboard (dashboard.pdf)
 
@@ -133,10 +132,10 @@ Country Breakdown Table (Country, Net Valid Revenue, and Total Orders)
 
 ## Quickstart & Verification
 
-### Configure environment (optional):
+### Configure environment (optional, required for running `pipeline.py`):
 
 ```text
-cp .env.example .env
+Create a local `.env` file (`chmod 600 .env`) with `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `KAGGLE_USERNAME`, and `KAGGLE_KEY`.
 ```
 
 ### Install Dependencies:
