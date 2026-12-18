@@ -57,6 +57,15 @@ jobs:
       cancel-in-progress: false
 
     steps:
+      - name: Record current known-good commit
+        id: pre_deploy
+        run: |
+          set -euo pipefail
+          cd "/home/one-winged-adi/analytics-assessment"
+          PREV_SHA="$(git rev-parse HEAD)"
+          echo "prev_sha=${PREV_SHA}" >> "$GITHUB_OUTPUT"
+          echo "==> Recorded rollback target: ${PREV_SHA}"
+
       - name: Pull latest code and sync dependencies
         run: |
           set -euo pipefail
@@ -97,6 +106,43 @@ jobs:
           auth_setting="$(sudo -n sshd -T | grep -i "^passwordauthentication" || true)"
           echo "$auth_setting" | grep -qi "^passwordauthentication no$"
 
-
           echo "==> All post-deployment service and hardening checks passed."
+
+      - name: Rollback to previous known-good commit
+        if: failure() && steps.pre_deploy.outputs.prev_sha != ''
+        run: |
+          set -euo pipefail
+          cd "/home/one-winged-adi/analytics-assessment"
+          PREV_SHA="${{ steps.pre_deploy.outputs.prev_sha }}"
+
+          echo "==> Deploy or verification failed. Rolling back to ${PREV_SHA}..."
+          git reset --hard "$PREV_SHA"
+
+          if [ -d ".venv" ]; then
+            source .venv/bin/activate
+          elif [ -d "venv" ]; then
+            source venv/bin/activate
+          fi
+
+          if [ -f "requirements.txt" ]; then
+            pip install -r requirements.txt --quiet
+          fi
+
+          echo "==> Rollback to ${PREV_SHA} complete."
+
+      - name: Send failure alert
+        if: failure()
+        env:
+          WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          PREV_SHA: ${{ steps.pre_deploy.outputs.prev_sha }}
+          FAILED_SHA: ${{ github.sha }}
+        run: |
+          if [ -n "$WEBHOOK_URL" ]; then
+            curl -sf -X POST -H "Content-Type: application/json" \
+              -d "{\"content\": \"🚨 **Deploy failed** on \`analytics-assessment\` (\`${FAILED_SHA:0:7}\`). Rolled back to \`${PREV_SHA:0:7}\`. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\"}" \
+              "$WEBHOOK_URL" || true
+            echo "==> Failure alert sent."
+          else
+            echo "==> ALERT_WEBHOOK_URL not configured. Skipping webhook notification."
+          fi
 
