@@ -1,3 +1,27 @@
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    run_id            BIGSERIAL PRIMARY KEY,
+    commit_sha        TEXT        NOT NULL,
+    environment       TEXT        NOT NULL DEFAULT 'ubuntu-server-lts',
+    trigger_source    TEXT        NOT NULL DEFAULT 'local', -- 'ci-deploy', 'manual', 'scheduled'
+    status            TEXT        NOT NULL CHECK (status IN ('running', 'success', 'failed', 'rolled_back')),
+    rollback_status   TEXT        NOT NULL DEFAULT 'none' CHECK (rollback_status IN ('none', 'triggered', 'succeeded', 'failed')),
+    started_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at       TIMESTAMPTZ,
+    duration_ms       INTEGER     CHECK (duration_ms IS NULL OR duration_ms >= 0),
+    rows_ingested     INTEGER     CHECK (rows_ingested IS NULL OR rows_ingested >= 0),
+    rows_clean        INTEGER     CHECK (rows_clean IS NULL OR rows_clean >= 0),
+    rows_quarantined  INTEGER     CHECK (rows_quarantined IS NULL OR rows_quarantined >= 0), -- C% + invalid/non-positive
+    error_message     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_started_at
+    ON pipeline_runs (started_at DESC);
+
+
+
+
+
+
 CREATE OR REPLACE VIEW kpi_overview AS
 SELECT
     SUM(line_total) AS total_revenue,
