@@ -1,5 +1,7 @@
 import csv
 import os
+import subprocess  # >>> NEW
+import time  # >>> NEW
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -140,6 +142,104 @@ def export_query_to_csv(cur: psycopg.Cursor[Any], query: str, dest: Path) -> Non
         writer.writerows(rows)
 
 
+# >>> NEW: Helper functions for deployment-scoped observability
+def get_commit_sha() -> str:
+    """Read GITHUB_SHA in CI, falling back to local git rev-parse."""
+    sha = os.getenv("GITHUB_SHA")
+    if sha:
+        return sha[:12]
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return "unknown"
+
+
+def start_pipeline_run(
+    conn: psycopg.Connection[Any],
+    trigger_source: str = "local",
+) -> tuple[int, float]:
+    """Ensure pipeline_runs exists and record the start of a run."""
+    commit_sha = get_commit_sha()
+    environment = os.getenv("PIPELINE_ENV", "ubuntu-server-lts")
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pipeline_runs (
+                run_id            BIGSERIAL PRIMARY KEY,
+                commit_sha        TEXT        NOT NULL,
+                environment       TEXT        NOT NULL DEFAULT 'ubuntu-server-lts',
+                trigger_source    TEXT        NOT NULL DEFAULT 'local',
+                status            TEXT        NOT NULL CHECK (status IN ('running', 'success', 'failed', 'rolled_back')),
+                rollback_status   TEXT        NOT NULL DEFAULT 'none' CHECK (rollback_status IN ('none', 'triggered', 'succeeded', 'failed')),
+                started_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                finished_at       TIMESTAMPTZ,
+                duration_ms       INTEGER     CHECK (duration_ms IS NULL OR duration_ms >= 0),
+                rows_ingested     INTEGER     CHECK (rows_ingested IS NULL OR rows_ingested >= 0),
+                rows_clean        INTEGER     CHECK (rows_clean IS NULL OR rows_clean >= 0),
+                rows_quarantined  INTEGER     CHECK (rows_quarantined IS NULL OR rows_quarantined >= 0),
+                error_message     TEXT
+            );
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO pipeline_runs (commit_sha, environment, trigger_source, status)
+            VALUES (%s, %s, %s, 'running')
+            RETURNING run_id;
+            """,
+            (commit_sha, environment, trigger_source),
+        )
+        run_id = cur.fetchone()[0]
+    conn.commit()
+    return run_id, time.perf_counter()
+
+
+def finish_pipeline_run(
+    conn: psycopg.Connection[Any],
+    run_id: int,
+    start_perf: float,
+    status: str,
+    rows_ingested: int | None = None,
+    rows_clean: int | None = None,
+    rows_quarantined: int | None = None,
+    rollback_status: str = "none",
+    error_message: str | None = None,
+) -> None:
+    """Update the pipeline_runs row with final status, duration, and row counts."""
+    duration_ms = int((time.perf_counter() - start_perf) * 1000)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE pipeline_runs
+            SET status = %s,
+                rollback_status = %s,
+                finished_at = NOW(),
+                duration_ms = %s,
+                rows_ingested = %s,
+                rows_clean = %s,
+                rows_quarantined = %s,
+                error_message = %s
+            WHERE run_id = %s;
+            """,
+            (
+                status,
+                rollback_status,
+                duration_ms,
+                rows_ingested,
+                rows_clean,
+                rows_quarantined,
+                error_message[:1000] if error_message else None,
+                run_id,
+            ),
+        )
+    conn.commit()
+# <<< END NEW
+
+
 def main() -> None:
     cfg = load_config()
     exports_dir = Path(cfg["exports_dir"])
@@ -155,224 +255,262 @@ def main() -> None:
     print("Columns:", headers)
     print(f"Raw row count: {len(rows):,}")
 
+    # >>> NEW: Capture trigger source and raw row count before opening DB transaction
+    trigger = os.getenv("PIPELINE_TRIGGER", "local")
+    rows_ingested = len(rows)
+    # <<< END NEW
+
     with psycopg.connect(cfg["database_url"]) as conn:
-        with conn.cursor() as cur:
-            cur.execute("DROP TABLE IF EXISTS raw_transactions CASCADE;")
-            cur.execute(
-                """
-                CREATE TABLE raw_transactions (
-                    invoice_no TEXT,
-                    stock_code TEXT,
-                    description TEXT,
-                    quantity BIGINT,
-                    invoice_timestamp TIMESTAMP,
-                    unit_price NUMERIC(12, 4),
-                    customer_id TEXT,
-                    country TEXT
-                );
-                """
-            )
+        # >>> NEW: Record run start and wrap execution in try/except
+        run_id, start_perf = start_pipeline_run(conn, trigger_source=trigger)
 
-            def get_val(row: list[str | None], key: str) -> str | None:
-                idx = col_idx.get(key)
-                if idx is None or idx >= len(row):
-                    return None
-                return row[idx]
-
-            c_cancellations = 0
-            bad_qty = 0
-            bad_price = 0
-            missing_customer = 0
-            insert_rows: list[tuple[Any, ...]] = []
-
-            for row in rows:
-                inv = get_val(row, "Invoice")
-                stock = get_val(row, "StockCode")
-                desc = get_val(row, "Description")
-                qty_raw = get_val(row, "Quantity")
-                ts_raw = get_val(row, "InvoiceDate")
-                price_raw = get_val(row, "Price")
-                cust = get_val(row, "Customer ID")
-                country = get_val(row, "Country")
-
-                if inv and inv.startswith("C"):
-                    c_cancellations += 1
-                qty = _parse_int(qty_raw)
-                if qty is None or qty <= 0:
-                    bad_qty += 1
-                price = _parse_float(price_raw)
-                if price is None or price <= 0:
-                    bad_price += 1
-                if not cust:
-                    missing_customer += 1
-
-                insert_rows.append(
-                    (
-                        inv,
-                        stock,
-                        desc,
-                        qty,
-                        _parse_timestamp(ts_raw),
-                        price,
-                        cust,
-                        country,
-                    )
+        try:
+        # <<< END NEW
+            with conn.cursor() as cur:
+                cur.execute("DROP TABLE IF EXISTS raw_transactions CASCADE;")
+                cur.execute(
+                    """
+                    CREATE TABLE raw_transactions (
+                        invoice_no TEXT,
+                        stock_code TEXT,
+                        description TEXT,
+                        quantity BIGINT,
+                        invoice_timestamp TIMESTAMP,
+                        unit_price NUMERIC(12, 4),
+                        customer_id TEXT,
+                        country TEXT
+                    );
+                    """
                 )
 
-            print(
-                "Audit summary -> "
-                f"C-cancellations: {c_cancellations:,}, "
-                f"non-positive/bad Qty: {bad_qty:,}, "
-                f"non-positive/bad Price: {bad_price:,}, "
-                f"missing Customer ID: {missing_customer:,}"
-            )
+                def get_val(row: list[str | None], key: str) -> str | None:
+                    idx = col_idx.get(key)
+                    if idx is None or idx >= len(row):
+                        return None
+                    return row[idx]
 
-            cur.executemany(
-                """
-                INSERT INTO raw_transactions (
-                    invoice_no, stock_code, description, quantity,
-                    invoice_timestamp, unit_price, customer_id, country
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
-                """,
-                insert_rows,
-            )
+                c_cancellations = 0
+                bad_qty = 0
+                bad_price = 0
+                missing_customer = 0
+                insert_rows: list[tuple[Any, ...]] = []
 
-            cur.execute("DROP TABLE IF EXISTS clean_sales CASCADE;")
-            cur.execute(
-                """
-                CREATE TABLE clean_sales (
-                    invoice_no TEXT NOT NULL CHECK (invoice_no NOT LIKE 'C%%'),
-                    stock_code TEXT,
-                    description TEXT,
-                    quantity BIGINT NOT NULL CHECK (quantity > 0),
-                    invoice_timestamp TIMESTAMP NOT NULL,
-                    unit_price NUMERIC(12, 4) NOT NULL CHECK (unit_price > 0),
-                    line_total NUMERIC(14, 4) NOT NULL CHECK (line_total > 0),
-                    customer_id TEXT,
-                    country TEXT
-                );
-                """
-            )
-            cur.execute(
-                """
-                INSERT INTO clean_sales (
-                    invoice_no,
-                    stock_code,
-                    description,
-                    quantity,
-                    invoice_timestamp,
-                    unit_price,
-                    line_total,
-                    customer_id,
-                    country
-                )
-                SELECT
-                    invoice_no,
-                    stock_code,
-                    description,
-                    quantity,
-                    invoice_timestamp,
-                    unit_price,
-                    (quantity::NUMERIC * unit_price)::NUMERIC(14, 4) AS line_total,
-                    customer_id,
-                    country
-                FROM raw_transactions
-                WHERE invoice_no IS NOT NULL
-                  AND invoice_no NOT LIKE 'C%%'
-                  AND quantity > 0
-                  AND unit_price > 0
-                  AND invoice_timestamp IS NOT NULL;
-                """
-            )
+                for row in rows:
+                    inv = get_val(row, "Invoice")
+                    stock = get_val(row, "StockCode")
+                    desc = get_val(row, "Description")
+                    qty_raw = get_val(row, "Quantity")
+                    ts_raw = get_val(row, "InvoiceDate")
+                    price_raw = get_val(row, "Price")
+                    cust = get_val(row, "Customer ID")
+                    country = get_val(row, "Country")
 
-            cur.execute("DROP TABLE IF EXISTS cancellations CASCADE;")
-            cur.execute(
-                """
-                CREATE TABLE cancellations (
-                    invoice_no TEXT NOT NULL CHECK (invoice_no LIKE 'C%%'),
-                    stock_code TEXT,
-                    description TEXT,
-                    quantity BIGINT,
-                    invoice_timestamp TIMESTAMP,
-                    unit_price NUMERIC(12, 4),
-                    line_total NUMERIC(14, 4),
-                    customer_id TEXT,
-                    country TEXT
-                );
-                """
-            )
-            cur.execute(
-                """
-                INSERT INTO cancellations (
-                    invoice_no,
-                    stock_code,
-                    description,
-                    quantity,
-                    invoice_timestamp,
-                    unit_price,
-                    line_total,
-                    customer_id,
-                    country
-                )
-                SELECT
-                    invoice_no,
-                    stock_code,
-                    description,
-                    quantity,
-                    invoice_timestamp,
-                    unit_price,
-                    (quantity::NUMERIC * unit_price)::NUMERIC(14, 4) AS line_total,
-                    customer_id,
-                    country
-                FROM raw_transactions
-                WHERE invoice_no LIKE 'C%%';
-                """
-            )
+                    if inv and inv.startswith("C"):
+                        c_cancellations += 1
+                    qty = _parse_int(qty_raw)
+                    if qty is None or qty <= 0:
+                        bad_qty += 1
+                    price = _parse_float(price_raw)
+                    if price is None or price <= 0:
+                        bad_price += 1
+                    if not cust:
+                        missing_customer += 1
 
-            cur.execute("SELECT COUNT(*) FROM clean_sales;")
-            clean_rows = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM cancellations;")
-            cancel_rows = cur.fetchone()[0]
-            print(f"Clean sales row count: {clean_rows:,} | Cancellations row count: {cancel_rows:,}")
-
-            export_query_to_csv(cur, "SELECT * FROM clean_sales;", exports_dir / "clean_sales.csv")
-            export_query_to_csv(cur, "SELECT * FROM cancellations;", exports_dir / "cancellations.csv")
-
-            metrics_sql_path = Path(__file__).resolve().parent / "metrics_definitions.sql"
-            if metrics_sql_path.exists():
-                cur.execute(metrics_sql_path.read_text(encoding="utf-8"))
-                cur.execute("SELECT * FROM kpi_overview;")
-                overview = cur.fetchone()
-                if overview:
-                    print(
-                        "KPI overview -> "
-                        f"revenue: {overview[0]:,.2f}, "
-                        f"orders: {overview[1]:,}, "
-                        f"units: {overview[2]:,}, "
-                        f"AOV: {overview[3]:,.2f}, "
-                        f"known-customer revenue: {overview[4]:,.2f}, "
-                        f"unique customers: {overview[6]:,}"
+                    insert_rows.append(
+                        (
+                            inv,
+                            stock,
+                            desc,
+                            qty,
+                            _parse_timestamp(ts_raw),
+                            price,
+                            cust,
+                            country,
+                        )
                     )
 
-                export_query_to_csv(
-                    cur, "SELECT * FROM kpi_monthly_revenue;", exports_dir / "kpi_monthly_revenue.csv"
+                print(
+                    "Audit summary -> "
+                    f"C-cancellations: {c_cancellations:,}, "
+                    f"non-positive/bad Qty: {bad_qty:,}, "
+                    f"non-positive/bad Price: {bad_price:,}, "
+                    f"missing Customer ID: {missing_customer:,}"
                 )
-                export_query_to_csv(
-                    cur, "SELECT * FROM kpi_top_products;", exports_dir / "kpi_top_products.csv"
-                )
-                export_query_to_csv(
-                    cur, "SELECT * FROM kpi_top_countries;", exports_dir / "kpi_top_countries.csv"
-                )
-                export_query_to_csv(
-                    cur, "SELECT * FROM kpi_customer_retention;", exports_dir / "kpi_customer_retention.csv"
-                )
-                export_query_to_csv(
-                    cur, "SELECT * FROM kpi_customer_clv;", exports_dir / "kpi_customer_clv.csv"
-                )
-            else:
-                print(f"Warning: {metrics_sql_path} not found; skipped KPI views and exports.")
 
-        conn.commit()
+                cur.executemany(
+                    """
+                    INSERT INTO raw_transactions (
+                        invoice_no, stock_code, description, quantity,
+                        invoice_timestamp, unit_price, customer_id, country
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                    """,
+                    insert_rows,
+                )
+
+                cur.execute("DROP TABLE IF EXISTS clean_sales CASCADE;")
+                cur.execute(
+                    """
+                    CREATE TABLE clean_sales (
+                        invoice_no TEXT NOT NULL CHECK (invoice_no NOT LIKE 'C%%'),
+                        stock_code TEXT,
+                        description TEXT,
+                        quantity BIGINT NOT NULL CHECK (quantity > 0),
+                        invoice_timestamp TIMESTAMP NOT NULL,
+                        unit_price NUMERIC(12, 4) NOT NULL CHECK (unit_price > 0),
+                        line_total NUMERIC(14, 4) NOT NULL CHECK (line_total > 0),
+                        customer_id TEXT,
+                        country TEXT
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO clean_sales (
+                        invoice_no,
+                        stock_code,
+                        description,
+                        quantity,
+                        invoice_timestamp,
+                        unit_price,
+                        line_total,
+                        customer_id,
+                        country
+                    )
+                    SELECT
+                        invoice_no,
+                        stock_code,
+                        description,
+                        quantity,
+                        invoice_timestamp,
+                        unit_price,
+                        (quantity::NUMERIC * unit_price)::NUMERIC(14, 4) AS line_total,
+                        customer_id,
+                        country
+                    FROM raw_transactions
+                    WHERE invoice_no IS NOT NULL
+                      AND invoice_no NOT LIKE 'C%%'
+                      AND quantity > 0
+                      AND unit_price > 0
+                      AND invoice_timestamp IS NOT NULL;
+                    """
+                )
+
+                cur.execute("DROP TABLE IF EXISTS cancellations CASCADE;")
+                cur.execute(
+                    """
+                    CREATE TABLE cancellations (
+                        invoice_no TEXT NOT NULL CHECK (invoice_no LIKE 'C%%'),
+                        stock_code TEXT,
+                        description TEXT,
+                        quantity BIGINT,
+                        invoice_timestamp TIMESTAMP,
+                        unit_price NUMERIC(12, 4),
+                        line_total NUMERIC(14, 4),
+                        customer_id TEXT,
+                        country TEXT
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO cancellations (
+                        invoice_no,
+                        stock_code,
+                        description,
+                        quantity,
+                        invoice_timestamp,
+                        unit_price,
+                        line_total,
+                        customer_id,
+                        country
+                    )
+                    SELECT
+                        invoice_no,
+                        stock_code,
+                        description,
+                        quantity,
+                        invoice_timestamp,
+                        unit_price,
+                        (quantity::NUMERIC * unit_price)::NUMERIC(14, 4) AS line_total,
+                        customer_id,
+                        country
+                    FROM raw_transactions
+                    WHERE invoice_no LIKE 'C%%';
+                    """
+                )
+
+                cur.execute("SELECT COUNT(*) FROM clean_sales;")
+                clean_rows = cur.fetchone()[0]
+                cur.execute("SELECT COUNT(*) FROM cancellations;")
+                cancel_rows = cur.fetchone()[0]
+                print(
+                    f"Clean sales row count: {clean_rows:,} | "
+                    f"Cancellations row count: {cancel_rows:,}"
+                )
+
+                export_query_to_csv(cur, "SELECT * FROM clean_sales;", exports_dir / "clean_sales.csv")
+                export_query_to_csv(cur, "SELECT * FROM cancellations;", exports_dir / "cancellations.csv")
+
+                metrics_sql_path = Path(__file__).resolve().parent / "metrics_definitions.sql"
+                if metrics_sql_path.exists():
+                    cur.execute(metrics_sql_path.read_text(encoding="utf-8"))
+                    cur.execute("SELECT * FROM kpi_overview;")
+                    overview = cur.fetchone()
+                    if overview:
+                        print(
+                            "KPI overview -> "
+                            f"revenue: {overview[0]:,.2f}, "
+                            f"orders: {overview[1]:,}, "
+                            f"units: {overview[2]:,}, "
+                            f"AOV: {overview[3]:,.2f}, "
+                            f"known-customer revenue: {overview[4]:,.2f}, "
+                            f"unique customers: {overview[6]:,}"
+                        )
+
+                    export_query_to_csv(
+                        cur, "SELECT * FROM kpi_monthly_revenue;", exports_dir / "kpi_monthly_revenue.csv"
+                    )
+                    export_query_to_csv(
+                        cur, "SELECT * FROM kpi_top_products;", exports_dir / "kpi_top_products.csv"
+                    )
+                    export_query_to_csv(
+                        cur, "SELECT * FROM kpi_top_countries;", exports_dir / "kpi_top_countries.csv"
+                    )
+                    export_query_to_csv(
+                        cur, "SELECT * FROM kpi_customer_retention;", exports_dir / "kpi_customer_retention.csv"
+                    )
+                    export_query_to_csv(
+                        cur, "SELECT * FROM kpi_customer_clv;", exports_dir / "kpi_customer_clv.csv"
+                    )
+                else:
+                    print(f"Warning: {metrics_sql_path} not found; skipped KPI views and exports.")
+
+            conn.commit()
+
+            # >>> NEW: Log successful run metrics or rollback and log failure
+            rows_quarantined = rows_ingested - clean_rows
+            finish_pipeline_run(
+                conn,
+                run_id=run_id,
+                start_perf=start_perf,
+                status="success",
+                rows_ingested=rows_ingested,
+                rows_clean=clean_rows,
+                rows_quarantined=rows_quarantined,
+            )
+            print(f"Recorded successful run_id={run_id} in pipeline_runs.")
+        except Exception as exc:
+            conn.rollback()
+            finish_pipeline_run(
+                conn,
+                run_id=run_id,
+                start_perf=start_perf,
+                status="failed",
+                rows_ingested=rows_ingested,
+                error_message=str(exc),
+            )
+            raise
+        # <<< END NEW
 
     print(f"Exported CSVs to {exports_dir}")
 
