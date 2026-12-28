@@ -7,23 +7,24 @@
 --     -f sql/rbac_roles.sql
 -- =============================================================================
 
+
+
 -- 1. Create read-only roles (idempotent; retail_pipeline already owns objects)
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'analyst_readonly') THEN
-        EXECUTE format(
-            'CREATE ROLE analyst_readonly LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE',
-            :'analyst_password'
-        );
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bi_service') THEN
-        EXECUTE format(
-            'CREATE ROLE bi_service LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE',
-            :'bi_password'
-        );
-    END IF;
-END
-$$;
+SELECT format(
+    'CREATE ROLE analyst_readonly LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE',
+    :'analyst_password'
+)
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'analyst_readonly')
+\gexec
+
+SELECT format(
+    'CREATE ROLE bi_service LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE',
+    :'bi_password'
+)
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bi_service')
+\gexec
+
+
 
 -- 2. Lock down default PUBLIC privileges on schema public
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
