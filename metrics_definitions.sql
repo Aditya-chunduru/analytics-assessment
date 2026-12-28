@@ -27,7 +27,7 @@ SELECT
     SUM(line_total) AS total_revenue,
     COUNT(DISTINCT invoice_no) AS total_orders,
     SUM(quantity) AS total_units_sold,
-    SUM(line_total) / NULLIF(COUNT(DISTINCT invoice_no), 0) AS avg_order_value,
+    ROUND(SUM(line_total) / NULLIF(COUNT(DISTINCT invoice_no), 0), 2) AS avg_order_value,
     SUM(CASE WHEN customer_id IS NOT NULL THEN line_total ELSE 0 END) AS known_customer_revenue,
     COUNT(DISTINCT CASE WHEN customer_id IS NOT NULL THEN invoice_no END) AS known_customer_orders,
     COUNT(DISTINCT customer_id) AS unique_customers
@@ -39,7 +39,7 @@ SELECT
     SUM(line_total) AS monthly_revenue,
     COUNT(DISTINCT invoice_no) AS monthly_orders,
     SUM(quantity) AS monthly_units_sold,
-    SUM(line_total) / NULLIF(COUNT(DISTINCT invoice_no), 0) AS monthly_aov
+    ROUND(SUM(line_total) / NULLIF(COUNT(DISTINCT invoice_no), 0), 2) AS monthly_aov
 FROM clean_sales
 GROUP BY 1
 ORDER BY 1;
